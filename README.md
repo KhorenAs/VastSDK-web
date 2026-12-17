@@ -30,19 +30,22 @@ The browser loads dash.js on demand when it selects a DASH ad.
 
 ### Installing
 
-Not on npm yet — publishing needs the `@kinodaran` scope, which is the owner's
-step ([GO-LIVE.md](GO-LIVE.md)). Until then, build and pack:
+Download all three packages from [VastSDK Web 0.3.0](https://github.com/KhorenAs/VastSDK-web/releases/tag/v0.3.0)
+and install them together. See the [measurement migration guide](docs/measurement.md)
+for the new observer API and verification codes.
+
+```bash
+npm install ./kinodaran-vast-core-0.3.0.tgz ./kinodaran-vast-kit-0.3.0.tgz ./kinodaran-vast-videojs-0.3.0.tgz
+```
+
+To build the same three packages locally, run
 
 ```bash
 npm install && npm run build
 npm pack --workspace @kinodaran/vast-core --workspace @kinodaran/vast-kit --workspace @kinodaran/vast-videojs
 ```
 
-and install the three `.tgz` files in the host. Once published:
-
-```bash
-npm install @kinodaran/vast-videojs @kinodaran/vast-kit @kinodaran/vast-core
-```
+Install the resulting files using the command above. This release uses GitHub release assets.
 
 ## Playing a break with Video.js
 
@@ -313,10 +316,14 @@ returns the same object until something changes — `useSyncExternalStore`-ready
 
 ## Measurement
 
-`session.measurement` is where an Open Measurement integration plugs in; the SDK
-parses `<AdVerifications>` and never executes them. With nothing configured,
-every vendor that asked is told `verificationNotExecuted` and every
-`<ViewableImpression>` hears `<ViewUndetermined>`, because that is the truth.
+Pass a `VastMeasurementV1` adapter to `createVastVideojs` or `VastAdSession`.
+A presentation receives one stream of playback events regardless of the
+number of tracking URLs. Host measurements can report one viewability outcome
+per ad independently of verification. Vendor code execution stays in the host.
+
+See the [integration guide](docs/measurement.md) for migration, first-frame
+handling, macro values, PiP and controls, and the
+[local mock adapter](examples/MockMeasurementAdapter.ts) for a runnable example.
 
 ## Delivery and privacy
 

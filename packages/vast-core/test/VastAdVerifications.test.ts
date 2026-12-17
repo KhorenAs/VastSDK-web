@@ -205,7 +205,7 @@ describe('VastAdVerifications', () => {
     )
 
     const verification = ad.adVerifications[0]!
-    expect(omidResource(verification), 'reason 1, not reason 3').toBeNull()
+    expect(omidResource(verification), 'unsupported resource').toBeNull()
     expect(verification.resources[0]!.kind).toBe('executable')
     expect(verification.resources[0]!.type).toBe('binary')
     expect(verification.notExecutedTrackers.length).toBe(1)
@@ -300,7 +300,7 @@ describe('VastAdVerifications', () => {
     return out
   }
 
-  /** Reason 3: there was a usable resource and nothing was asked to run it. */
+  /** Without an integration the framework is unsupported. */
   it('usableResourceWithNoMeasurementReportsNotExecuted', () => {
     const ad = firstAd(
       inLine({
@@ -320,7 +320,7 @@ describe('VastAdVerifications', () => {
     expect(reasons(beacons(ad))).toEqual([VastNotExecutedReason.NOT_EXECUTED])
   })
 
-  /** Reason 1: nothing here could ever have run, measurement or not. */
+  /** Native-only resources are likewise unsupported. */
   it('executableOnlyResourceReportsResourceNotSupported', () => {
     const ad = firstAd(
       inLine({
@@ -365,7 +365,7 @@ describe('VastAdVerifications', () => {
     const expanded = new VastMacroExpander().expandUrl('https://measure.com/ne?r=%5BREASON%5D', {
       verificationNotExecutedReason: VastNotExecutedReason.NOT_EXECUTED,
     })
-    expect(expanded).toBe('https://measure.com/ne?r=3')
+    expect(expanded).toBe('https://measure.com/ne?r=2')
   })
 
   it('reasonMacroIsUnknownOnOtherBeacons', () => {
@@ -374,15 +374,27 @@ describe('VastAdVerifications', () => {
 
   it('verificationVendorsMacroListsTheVendors', () => {
     const expanded = new VastMacroExpander().expandUrl('https://ads.test/t?v=%5BVERIFICATIONVENDORS%5D', {
-      verificationVendors: ['one.com-omid', 'two.com'],
+      verificationVendors: ['one.com-omid', 'two.com,a/b'],
     })
-    expect(expanded).toBe('https://ads.test/t?v=one.com-omid%2Ctwo.com')
+    expect(expanded).toBe('https://ads.test/t?v=one.com-omid,two.com%2Ca%2Fb')
   })
 
   it('verificationVendorsMacroIsUnknownWhenNoneWereNamed', () => {
     expect(new VastMacroExpander().expandUrl('https://ads.test/t?v=%5BVERIFICATIONVENDORS%5D', {})).toBe(
       'https://ads.test/t?v=-1',
     )
+  })
+
+  it('selects only an absolute HTTPS OMID script and keeps opaque parameters', () => {
+    const ad = firstAd(inLine({
+      verifications: '<AdVerifications><Verification vendor="example">' +
+        ['http://example.org/a', 'https://user@example.org/b', '/script', 'https://example.org/good.js']
+          .map((url) => '<JavaScriptResource apiFramework="omid">' + url + '</JavaScriptResource>').join('') +
+        '<VerificationParameters>opaque=1</VerificationParameters></Verification></AdVerifications>',
+    }))
+    const verification = ad.adVerifications[0]!
+    expect(omidResource(verification)?.url).toBe('https://example.org/good.js')
+    expect(verification.parameters).toBe('opaque=1')
   })
 
   it('omidPartnerMacro', () => {

@@ -39,9 +39,7 @@ export interface VastMacroContext {
    */
   readonly pageUrl?: string | null
   /**
-   * Vendors named in the ad's `<AdVerifications>`. Reported as unknown while
-   * empty, which is the difference between "nobody asked" and "somebody
-   * asked and we are not saying".
+   * Vendor keys supported by the ready integration, independent of the response.
    */
   readonly verificationVendors?: readonly string[]
   /** The OMID partner name and version, when a measurement integration is present to have one. */
@@ -132,10 +130,13 @@ export class VastMacroExpander {
     const encode = VastMacroExpander.encode
     const unknown = VastMacroExpander.UNKNOWN_VALUE
 
-    const custom = ownValue(context.custom, name)
+    // A host extension must never override actual measurement capabilities.
+    const reserved = name === 'REASON' || name === 'VERIFICATIONVENDORS' ||
+      name === 'OMIDPARTNER' || name === 'APIFRAMEWORKS'
+    const custom = reserved ? null : ownValue(context.custom, name)
     if (custom !== null) return encode(custom)
     const host = context.host ?? {}
-    const hostCustom = ownValue(host.custom, name)
+    const hostCustom = reserved ? null : ownValue(host.custom, name)
     if (hostCustom !== null) return encode(hostCustom)
 
     switch (name) {
@@ -147,7 +148,7 @@ export class VastMacroExpander {
 
       case 'VERIFICATIONVENDORS': {
         const vendors = context.verificationVendors ?? []
-        return vendors.length === 0 ? unknown : encode(vendors.join(','))
+        return vendors.length === 0 ? unknown : vendors.map(encode).join(',')
       }
 
       case 'OMIDPARTNER':

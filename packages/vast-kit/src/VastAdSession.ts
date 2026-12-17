@@ -45,7 +45,8 @@ import type { VastBeaconTransport } from './VastBeaconTransport.js'
 import type { VastBorrowedVideo, VastContentPlayer } from './VastContentPlayer.js'
 import { VastFetchLoader, VastFetchTransport } from './VastHttp.js'
 import { VastLog } from './VastLog.js'
-import type { VastMeasurement, VastMeasurementEvent } from './VastMeasurement.js'
+import type { VastMeasurementAdapter, VastMeasurementControl, VastMeasurementSurface, VastViewability } from './VastMeasurement.js'
+import { VastMeasurementRun, measurementCapabilities } from './VastMeasurementRun.js'
 import { VastMediaSessionLock } from './VastMediaSessionLock.js'
 import { VastPictureInPicture, isInPictureInPicture } from './VastPictureInPicture.js'
 import { vastStringsFor } from './VastStrings.js'
@@ -58,6 +59,9 @@ export interface VastAdSessionOptions {
    * the player element (`player.el()`), so the break follows it into fullscreen.
    */
   readonly container: HTMLElement
+  readonly measurement?: VastMeasurementAdapter | null
+  /** Disable adapter callbacks, capability claims and measurement result URLs. Defaults to true. */
+  readonly measurementReportingEnabled?: boolean
   /**
    * The content the break interrupts. Optional: without one the host pauses
    * and resumes its own player around `playBreak`. `vast-videojs` supplies one
@@ -103,6 +107,8 @@ interface Slot {
   mediaFile: VastMediaFile
   readonly mp4Fallback: VastMediaFile | null
   readonly engine: VastTrackingEngine
+  readonly measurement: VastMeasurementRun
+  stopObservingMedia?: () => void
   loadedReported: boolean
   started: boolean
   skipped: boolean
@@ -150,7 +156,25 @@ export class VastAdSession {
    * `verificationNotExecuted` to every vendor that asked, which is the honest
    * answer and the whole reason the field is optional.
    */
-  measurement: VastMeasurement | null = null
+  measurement: VastMeasurementAdapter | null = null
+  private reportingEnabled = true
+
+  get measurementReportingEnabled(): boolean {
+    return this.reportingEnabled
+  }
+
+  /** Withdrawal closes the current run. Enabling again applies to the next presentation. */
+  set measurementReportingEnabled(enabled: boolean) {
+    this.reportingEnabled = enabled
+    if (enabled) return
+    const slot = this.activeSlot ?? this.pendingSlot
+    if (slot) {
+      slot.measurement.cancel()
+      this.finishMeasurement(slot)
+    }
+  }
+
+  private readonly measurementControls = new Set<VastMeasurementControl>()
 
   /** The element the creative plays in, and the layer the overlay mounts into. */
   readonly adPlayer: VastAdPlayer
@@ -220,6 +244,8 @@ export class VastAdSession {
   private visibilityWaiter: (() => void) | null = null
 
   constructor(options: VastAdSessionOptions) {
+    this.measurement = options.measurement ?? null
+    this.reportingEnabled = options.measurementReportingEnabled ?? true
     this.configuration = { ...DEFAULT_CONFIGURATION, ...options.configuration }
     this.environment = { ...defaultEnvironment(this.configuration), ...options.environment }
     this.content = options.content ?? null
@@ -229,6 +255,12 @@ export class VastAdSession {
       this.environment.loader,
       this.configuration.maxWrapperDepth,
       this.configuration.wrapperTimeoutSeconds,
+      (url) => {
+        const capabilities = measurementCapabilities(this.reportingEnabled ? this.measurement : null)
+        // Leave unrelated vendor templates and signed URLs untouched.
+        return url.replace(/(?:\[|%5[Bb])(?:APIFRAMEWORKS|VERIFICATIONVENDORS|OMIDPARTNER|REASON)(?:\]|%5[Dd])/g,
+          (macro) => this.macros.expand(macro, capabilities))
+      },
     )
     this.mediaSessionLock = new VastMediaSessionLock(this.environment.nowPlayingTitle)
     this.snapshot = this.makeSnapshot()
@@ -477,12 +509,17 @@ export class VastAdSession {
       this.failUnplayed(ad, VastError.NO_SUPPORTED_MEDIA_FILE)
       return null
     }
-    return {
+    const slot: Slot = {
       index,
       ad,
       mediaFile: file,
       mp4Fallback,
-      engine: new VastTrackingEngine(ad, null, this.measurement !== null),
+      // The run owns all verification and viewability outcomes, even when
+      // no adapter exists. A bare tracking engine retains its standalone defaults.
+      measurement: new VastMeasurementRun(ad, (beacons) => this.send(beacons, slot)),
+      engine: new VastTrackingEngine(ad, null, true, (kind) => {
+        slot.measurement.event(kind, slot.engine.duration, this.lastTick?.isMuted ?? false)
+      }, true),
       loadedReported: false,
       started: false,
       skipped: false,
@@ -493,6 +530,7 @@ export class VastAdSession {
       failure: null,
       done: null,
     }
+    return slot
   }
 
   /** §3.3.1: a failed pod member is replaced by an unplayed stand-alone ad, if the response had one. */
@@ -507,7 +545,7 @@ export class VastAdSession {
   }
 
   private failUnplayed(ad: VastAd, error: VastError): void {
-    const engine = new VastTrackingEngine(ad, null, this.measurement !== null)
+    const engine = new VastTrackingEngine(ad)
     this.send(engine.fail(error), null, ad)
     this.lastOutcome = { type: 'failed', error }
     this.emit('adFailed', error, ad)
@@ -540,6 +578,8 @@ export class VastAdSession {
   private async endBreak(changesState: boolean): Promise<void> {
     this.stopTicking()
     this.scheduler = null
+    const current = this.activeSlot ?? this.pendingSlot
+    if (current) this.finishMeasurement(current)
     this.activeSlot = null
     this.pendingSlot = null
     // The ad is over: the media controls stop describing it now, not once the film is back.
@@ -647,6 +687,11 @@ export class VastAdSession {
     return new Promise((done) => {
       slot.done = done
       this.pendingSlot = slot
+      this.lastTick = null
+      if (this.reportingEnabled) slot.measurement.begin(this.measurement, this.measurementSurface())
+      else slot.measurement.cancel()
+      if (this.destroyed || slot.finished) return
+      if (slot.measurement.active) this.observeMedia(slot)
       // The previous creative's skip is not this one's: a host UI reading the
       // snapshot between two ads must not offer a skip there is nothing to take.
       this.canSkip = false
@@ -720,9 +765,9 @@ export class VastAdSession {
       this.holds.clear()
       this.heldPlayback = false
       this.emit('adFinished', slot.ad, outcome)
-      this.measurement?.finish()
       this.activeSlot = null
     }
+    this.finishMeasurement(slot)
     this.adPlayer.pause()
     this.complete(slot)
   }
@@ -748,16 +793,11 @@ export class VastAdSession {
     this.state = { type: 'playing' }
     this.publish()
     this.verifyClickPath(slot.ad)
-    // Before the impression: a measurement session has to exist for the
-    // impression it is being asked to attest to.
-    this.measurement?.begin({
-      ad: slot.ad,
-      verifications: slot.ad.adVerifications,
-      videoElement: this.adPlayer.video,
-      slotElement: this.adPlayer.layer,
-    })
+    if (slot.finished || this.destroyed) return
+    this.refreshMeasurementSurface()
     if (!this.borrowedVideo) this.pictureInPicture.enter(this.content?.videoElement)
     this.emit('adStarted', slot.ad, this.adPosition)
+    if (slot.finished || this.destroyed) return
     if (this.configuration.mediaSession === 'describesAd') {
       this.mediaSessionLock.engage(slot.ad, { play: () => this.resume(), pause: () => this.pause() })
     }
@@ -775,6 +815,13 @@ export class VastAdSession {
       if (this.activeSlot !== slot || slot.finished) return
       this.lastTick = tick
       this.send(slot.engine.advance(tick), slot)
+      if (this.destroyed || slot.finished) return
+      if (tick.itemIsOurs === false) {
+        slot.failure = VastError.MEDIA_FILE_DISPLAY_PROBLEM
+        this.emit('adFailed', slot.failure, slot.ad)
+        this.endSlot(slot)
+        return
+      }
       this.update(tick, slot.ad)
 
       const now = this.environment.uptimeSeconds()
@@ -790,10 +837,6 @@ export class VastAdSession {
         this.stall(slot)
         return
       }
-
-      // Finished by coverage: the engine has reported `complete`. The element
-      // plays the last frames on its own and ends; nothing further needs a tick.
-      if (slot.engine.isFinished) this.stopTicking()
     })
   }
 
@@ -827,26 +870,17 @@ export class VastAdSession {
     if (this.state.type !== 'playing') return
     // The creative running out stops the element like anything else does, and
     // `pause` after `complete` is a sequence no ad server should be sent.
-    if (slot.engine.isFinished || this.remainingTime <= END_OF_CREATIVE_MARGIN_SECONDS) return
+    if (slot.engine.isFinished || this.adPlayer.video.ended) return
     this.send(slot.engine.report('pause'), slot)
     this.setState({ type: 'paused' })
   }
 
-  /**
-   * The playhead stuck while the element claimed to be playing. A creative
-   * already watched through counts as complete — the engine says so — and
-   * anything else is a 402, which the host hears whether or not the response
-   * gave an `<Error>` URI to tell, and which is the outcome the break reports.
-   */
+  /** A late stall still lacks a natural end. */
   private stall(slot: Slot): void {
     this.stopTicking()
-    const engine = slot.engine
-    const watchedThrough = engine.duration > 0 && engine.watched >= engine.duration * VastTrackingEngine.COMPLETION_THRESHOLD
-    this.send(engine.playbackDidStall(), slot)
-    if (!watchedThrough) {
-      slot.failure = VastError.MEDIA_FILE_TIMEOUT
-      this.emit('adFailed', VastError.MEDIA_FILE_TIMEOUT, slot.ad)
-    }
+    this.send(slot.engine.playbackDidStall(), slot)
+    slot.failure = VastError.MEDIA_FILE_TIMEOUT
+    this.emit('adFailed', slot.failure, slot.ad)
     this.endSlot(slot)
   }
 
@@ -863,10 +897,13 @@ export class VastAdSession {
     const outcome = this.outcomeFor(slot)
     slot.outcome = outcome
     this.lastOutcome = outcome
-    // Exactly once per `begin`, whatever the outcome: a measurement session
-    // left open counts against the vendor, not against us.
-    this.measurement?.finish()
+    if (outcome.type === 'failed' && slot.failure === null) {
+      slot.measurement.event({ type: 'error', error: outcome.error }, slot.engine.duration, this.isMuted)
+    }
+    // A host without an adapter may only know the final viewability outcome
+    // now. Accept its synchronous result before closing the token.
     this.emit('adFinished', slot.ad, outcome)
+    this.finishMeasurement(slot)
     if (this.activeSlot === slot) this.activeSlot = null
     this.adPlayer.pause()
     this.complete(slot)
@@ -878,7 +915,7 @@ export class VastAdSession {
     if (slot.failure !== null) return { type: 'failed', error: slot.failure }
     const engine = slot.engine
     if (!engine.isFinished) return { type: 'failed', error: VastError.MEDIA_FILE_TIMEOUT }
-    return engine.watched >= engine.duration * VastTrackingEngine.COMPLETION_THRESHOLD
+    return engine.completed
       ? { type: 'completed' }
       : { type: 'failed', error: VastError.MEDIA_FILE_DISPLAY_PROBLEM }
   }
@@ -929,6 +966,7 @@ export class VastAdSession {
 
   private readonly updateAdVisibility = (): void => {
     this.visibilityWaiter?.()
+    this.refreshMeasurementSurface()
     const video = this.adPlayer.video
     if (this.environment.isPageVisible() || isInPictureInPicture(video)) this.release('offScreen')
     else this.hold('offScreen')
@@ -992,7 +1030,8 @@ export class VastAdSession {
    */
   click(): string | null {
     const slot = this.activeSlot
-    if (!slot) return null
+    if (!slot || slot.finished || !slot.ad.linear.clickThrough || slot.engine.isFinished) return null
+    slot.measurement.event({ type: 'clickTracking' }, slot.engine.duration, this.isMuted)
     this.send(
       slot.ad.linear.clickTracking.map((url) => ({ kind: { type: 'clickTracking' } as const, url, adId: slot.ad.id })),
       slot,
@@ -1054,22 +1093,83 @@ export class VastAdSession {
     this.isMuted = muted
     if (!muted) this.mutedByAutoplayPolicy = false
     this.adPlayer.setMuted(muted)
+    this.activeSlot?.measurement.volumeChanged()
     this.publish()
     this.report(muted ? 'mute' : 'unmute')
   }
 
-  /** Reports a vendor's resource as having failed to load — only measurement can know this. */
-  reportVerificationNotExecuted(verification: VastVerification, reason: VastNotExecutedReason = 2): void {
-    const slot = this.activeSlot
-    if (!slot) return
-    this.send(
-      verification.notExecutedTrackers.map((url) => ({
-        kind: { type: 'verificationNotExecuted', reason } as const,
-        url,
-        adId: slot.ad.id,
-      })),
-      slot,
-    )
+  /** @deprecated Prefer the token-bound callback supplied to begin. */
+  reportVerificationNotExecuted(verification: VastVerification, reason: VastNotExecutedReason = 3): void {
+    this.activeSlot?.measurement.verification(verification, reason)
+  }
+
+  /** A token identifies a presentation, including when VAST ids are reused. */
+  get measurementToken(): symbol | null {
+    const run = this.activeSlot?.measurement
+    return run?.active ? run.token : null
+  }
+
+  /** Hosts may measure viewability without an OM adapter. */
+  reportViewability(token: symbol, result: VastViewability): boolean {
+    const run = this.activeSlot?.measurement
+    return run?.token === token && run.viewability(result)
+  }
+
+  /** Register individual controls, never the entire overlay or player. */
+  registerMeasurementControl(element: HTMLElement, purpose: VastMeasurementControl['purpose']): () => void {
+    const control = { element, purpose }
+    this.measurementControls.add(control)
+    this.refreshMeasurementSurface()
+    return () => {
+      this.measurementControls.delete(control)
+      this.refreshMeasurementSurface()
+    }
+  }
+
+  /** Call after a host changes custom controls or its presentation mode. */
+  readonly refreshMeasurementSurface = (): void => {
+    const slot = this.activeSlot ?? this.pendingSlot
+    if (slot && !slot.finished && slot.measurement.observing) slot.measurement.refresh(this.measurementSurface())
+  }
+
+  private measurementSurface(): VastMeasurementSurface {
+    const videoElement = this.adPlayer.video
+    const pip = isInPictureInPicture(videoElement)
+    const fullscreen = this.isFullscreen() || (videoElement as HTMLVideoElement & {
+      webkitDisplayingFullscreen?: boolean
+    }).webkitDisplayingFullscreen
+    return {
+      videoElement, slotElement: this.adPlayer.layer,
+      playerState: pip ? 'pictureInPicture' : !this.environment.isPageVisible() ? 'hidden' :
+        fullscreen ? 'fullscreen' : 'normal',
+      controls: pip ? [] : [...this.measurementControls].filter(({ element }) =>
+        element.isConnected && !element.closest('[hidden]')),
+    }
+  }
+
+  private observeMedia(slot: Slot): void {
+    const video = this.adPlayer.video
+    const cleanup: Array<() => void> = []
+    const listen = (target: EventTarget, event: string, handle: () => void): void => {
+      target.addEventListener(event, handle)
+      cleanup.push(() => target.removeEventListener(event, handle))
+    }
+    listen(video, 'volumechange', () => slot.measurement.volumeChanged())
+    listen(video, 'waiting', () => {
+      if (!video.paused && !video.seeking) slot.measurement.buffer(true)
+    })
+    listen(video, 'playing', () => slot.measurement.buffer(false))
+    for (const event of ['webkitpresentationmodechanged', 'webkitbeginfullscreen', 'webkitendfullscreen']) {
+      listen(video, event, this.refreshMeasurementSurface)
+    }
+    listen(video.ownerDocument, 'fullscreenchange', this.refreshMeasurementSurface)
+    slot.stopObservingMedia = () => cleanup.forEach((dispose) => dispose())
+  }
+
+  private finishMeasurement(slot: Slot): void {
+    slot.stopObservingMedia?.()
+    slot.stopObservingMedia = undefined
+    slot.measurement.finish()
   }
 
   /**
@@ -1094,13 +1194,14 @@ export class VastAdSession {
     this.resolution?.abort()
     this.visibilityWaiter?.()
     this.stopObservingVisibility()
+    this.measurementControls.clear()
     const doc = this.adPlayer.video.ownerDocument
     doc.removeEventListener('enterpictureinpicture', this.updateAdVisibility, true)
     doc.removeEventListener('leavepictureinpicture', this.updateAdVisibility, true)
     const active = this.activeSlot ?? this.pendingSlot
     if (active) {
       this.clearLoadTimer(active)
-      if (this.activeSlot === active && !active.finished) this.measurement?.finish()
+      this.finishMeasurement(active)
       active.finished = true
       this.complete(active)
     }
@@ -1238,32 +1339,12 @@ export class VastAdSession {
    */
   private send(beacons: readonly VastBeacon[], slot: Slot | null, ad: VastAd | null = slot?.ad ?? null): void {
     if (beacons.length === 0) return
-    this.notifyMeasurement(beacons, slot)
     this.notifyListener(beacons, ad)
     const expanded = beacons.map((beacon) => this.expandMacros(beacon, slot, ad))
     this.environment.transport.fire(expanded).catch(() => undefined)
   }
 
-  /**
-   * Measurement is driven from the beacons rather than from separate call sites,
-   * so what a vendor observes is the same sequence, in the same order, that the
-   * ad server is told about.
-   */
-  private notifyMeasurement(beacons: readonly VastBeacon[], slot: Slot | null): void {
-    const measurement = this.measurement
-    if (!measurement) return
-    let last: string | null = null
-    for (const beacon of beacons) {
-      const event = measurementEvent(beacon.kind, this.lastTick?.isMuted ?? false, slot?.engine.duration ?? 0)
-      // One `<Impression>` element per vendor is normal; one impression is what happened.
-      const key = event ? JSON.stringify(event) : null
-      if (!event || key === last) continue
-      last = key
-      measurement.record(event)
-    }
-  }
-
-  /** The listener hears the same sequence, in the same order, for the same reason measurement does. */
+  /** The public reported listener continues to describe actual outgoing requests. */
   private notifyListener(beacons: readonly VastBeacon[], ad: VastAd | null): void {
     let last: string | null = null
     for (const beacon of beacons) {
@@ -1289,8 +1370,7 @@ export class VastAdSession {
       playerSize: this.containerPixels(),
       isMuted: this.lastTick?.isMuted ?? null,
       isFullscreen: this.isFullscreen(),
-      verificationVendors: ad?.adVerifications.map((v) => v.vendor).filter((v): v is string => v !== null) ?? [],
-      omidPartner: this.measurement?.omidPartner ?? null,
+      ...(slot ? slot.measurement.macros : measurementCapabilities(this.reportingEnabled ? this.measurement : null)),
       host: {
         ...host,
         deviceUserAgent: host.deviceUserAgent ?? this.environment.userAgent,
@@ -1299,15 +1379,15 @@ export class VastAdSession {
       pageUrl: this.environment.pageUrl,
       mediaMimeType: slot?.mediaFile.mimeType ?? null,
       transactionId: this.transactionId,
-      executesOmid: this.measurement !== null,
     }
     return { ...beacon, url: this.macros.expandUrl(beacon.url, context) }
   }
 
   private isFullscreen(): boolean | null {
-    if (typeof document === 'undefined') return null
-    const element = document.fullscreenElement
-    return element ? element === this.adPlayer.container || element.contains(this.adPlayer.container) : false
+    const video = this.adPlayer.video
+    if (this.content?.fullscreen) return true
+    const element = video.ownerDocument.fullscreenElement
+    return element ? element === video || element === this.adPlayer.container || element.contains(video) : false
   }
 
   // MARK: - Publishing
@@ -1381,13 +1461,6 @@ const STALL_TIMEOUT_SECONDS = 10
 const ADVANCE_EPSILON_SECONDS = 0.01
 
 /**
- * How close to the end of a creative a stop stops being a pause: wider than
- * the engine's own completion margin and than one tick, so it holds whichever
- * of the end and the stop arrives first.
- */
-const END_OF_CREATIVE_MARGIN_SECONDS = 0.5
-
-/**
  * WCAG 2.2's minimum target size (2.5.8), in CSS pixels. The native SDKs use
  * their platforms' touch minimums; this is the web's.
  */
@@ -1403,42 +1476,6 @@ function breakPositionCode(position: VastBreakPosition | null): number | null {
       return 3
     default:
       return null
-  }
-}
-
-function measurementEvent(kind: VastBeaconKind, isMuted: boolean, duration: number): VastMeasurementEvent | null {
-  switch (kind.type) {
-    case 'impression':
-      return { type: 'impression' }
-    case 'progress':
-      return { type: 'progress', offset: kind.offset }
-    case 'clickTracking':
-    case 'customClick':
-      return { type: 'clicked' }
-    case 'error':
-      return { type: 'failed', error: kind.error }
-    // Both are only fired when nothing is measuring, so nobody is listening for them.
-    case 'verificationNotExecuted':
-    case 'viewUndetermined':
-      return null
-    case 'tracking':
-      switch (kind.event) {
-        case 'start':
-          return { type: 'start', duration, isMuted }
-        case 'firstQuartile':
-        case 'midpoint':
-        case 'thirdQuartile':
-        case 'complete':
-          return { type: 'quartile', event: kind.event }
-        case 'pause':
-          return { type: 'pause' }
-        case 'resume':
-          return { type: 'resume' }
-        case 'skip':
-          return { type: 'skipped' }
-        default:
-          return null
-      }
   }
 }
 

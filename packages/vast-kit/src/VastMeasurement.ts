@@ -1,57 +1,84 @@
-import type { VastAd, VastError, VastTrackingEvent, VastVerification } from '@kinodaran/vast-core'
+import type {
+  VastAd,
+  VastError,
+  VastNotExecutedReason,
+  VastTrackingEvent,
+  VastVerification,
+  VastVerificationResource,
+} from '@kinodaran/vast-core'
 
 /**
- * Where third-party measurement plugs in.
- *
- * The SDK parses `<AdVerifications>` and never executes it: running a vendor's
- * code means the IAB Open Measurement SDK for Web, which is licensed
- * separately, ships as its own script, and runs vendor JavaScript in iframes of
- * its own. None of that belongs in this library — so this interface is the
- * seam, and an implementation lives outside.
- *
- * Supplying one changes what the SDK reports. With no measurement configured,
- * every vendor is told `verificationNotExecuted`, because that is the truth. With
- * one configured the SDK goes quiet and the implementation owns the reporting,
- * including telling the session when a resource failed to load —
- * `RESOURCE_LOAD_ERROR` can only be known by whoever tried.
+ * Original observer API. Kept for source compatibility with exhaustive switches.
+ * Use VastMeasurementV1 for explicit readiness, extended media events and results.
  */
 export interface VastMeasurement {
-  /** One ad is about to be shown. Called before the impression. */
   begin(context: VastMeasurementContext): void
-
-  /** Playback reached something a measurement vendor cares about. */
   record(event: VastMeasurementEvent): void
-
-  /** The ad is over, by any route. Called exactly once per `begin`. */
   finish(): void
-
-  /**
-   * The OMID partner name and version, as the vendor's script sees it, for the
-   * `[OMIDPARTNER]` macro. `null` reports it as unknown — honest for an
-   * integration that is not OMID.
-   */
   readonly omidPartner?: string | null
 }
 
-/** What an implementation needs to open a measurement session. */
 export interface VastMeasurementContext {
   readonly ad: VastAd
   readonly verifications: readonly VastVerification[]
-  /** The element the creative plays in — what OM SDK for Web calls the video element. */
   readonly videoElement: HTMLVideoElement
-  /** The element the ad's UI is drawn over, for viewability geometry. */
   readonly slotElement: HTMLElement
 }
 
-/**
- * Modelled as one union rather than a method per event so that the *sequence*
- * can be asserted in a test. Measurement integrations fail on order far more
- * often than on any single call.
- */
+export type VastMeasurementAdapter = VastMeasurement | VastMeasurementV1
+
+/** The host owns vendor execution. This library never runs VAST JavaScript. */
+export interface VastMeasurementV1 {
+  /** Synchronous readiness. Legacy observers without this method never advertise OMID. */
+  isReady(): boolean
+  /** An explicit refusal yields VAST reason 1 for that verification. */
+  acceptsVerification?(verification: VastVerification, resource: VastVerificationResource): boolean
+  /** The actual OM Partner name/version. Both this value and positive readiness are required. */
+  readonly omidPartner?: string | null
+  /** Vendor keys supported by this integration, independent of any particular tag. */
+  readonly verificationVendors?: readonly string[]
+  begin(context: VastMeasurementContextV1): void
+  record(event: VastMeasurementEventV1): void
+  /** Updated bindings, including controls that appeared after the first frame. */
+  surfaceChanged?(surface: VastMeasurementSurface): void
+  /** Called once per begin, including teardown and errors. */
+  finish(): void
+}
+
+export type VastViewability = 'viewable' | 'notViewable' | 'viewUndetermined'
+export type VastPlayerState = 'normal' | 'fullscreen' | 'pictureInPicture' | 'hidden'
+
+/** A control identified by the UI. The integrator decides how to register it. */
+export interface VastMeasurementControl {
+  readonly element: HTMLElement
+  readonly purpose: 'videoControls' | 'closeAd' | 'other'
+}
+
+export interface VastMeasurementSurface {
+  readonly videoElement: HTMLVideoElement
+  readonly slotElement: HTMLElement
+  readonly playerState: VastPlayerState
+  readonly controls: readonly VastMeasurementControl[]
+}
+
+export interface VastMeasurementContextV1 extends VastMeasurementContext, VastMeasurementSurface {
+  /** Unique to one presentation, even if two ads share a VAST id. */
+  readonly token: symbol
+  /** Only supported resources accepted for this presentation. */
+  readonly resources: readonly {
+    readonly verification: VastVerification
+    readonly resource: VastVerificationResource
+  }[]
+  /** These callbacks expire at finish. Use them for asynchronous results. */
+  reportVerificationExecuted(verification: VastVerification): boolean
+  reportVerificationNotExecuted(verification: VastVerification, reason: VastNotExecutedReason): boolean
+  reportViewability(result: VastViewability): boolean
+}
+
 export type VastMeasurementEvent =
   | { readonly type: 'impression' }
   | { readonly type: 'start'; readonly duration: number; readonly isMuted: boolean }
-  /** `firstQuartile`, `midpoint`, `thirdQuartile` or `complete`. */
+  /** The original API represents completion as the final quartile. */
   | { readonly type: 'quartile'; readonly event: VastTrackingEvent }
   | { readonly type: 'progress'; readonly offset: number }
   | { readonly type: 'pause' }
@@ -59,3 +86,12 @@ export type VastMeasurementEvent =
   | { readonly type: 'skipped' }
   | { readonly type: 'clicked' }
   | { readonly type: 'failed'; readonly error: VastError }
+
+export type VastMeasurementEventV1 =
+  | Exclude<VastMeasurementEvent, { type: 'start' }>
+  | { readonly type: 'start'; readonly duration: number; readonly isMuted: boolean; readonly volume: number }
+  | { readonly type: 'loaded' }
+  | { readonly type: 'bufferStart' }
+  | { readonly type: 'bufferFinish' }
+  | { readonly type: 'volumeChange'; readonly volume: number }
+  | { readonly type: 'playerStateChange'; readonly state: VastPlayerState }

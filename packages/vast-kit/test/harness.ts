@@ -5,7 +5,7 @@ import type { VastAdOutcome, VastAdState, VastClock, VastConfiguration } from '.
 import type { VastBeaconTransport } from '../src/VastBeaconTransport.js'
 import type { VastContentPlayer } from '../src/VastContentPlayer.js'
 import { VastLog } from '../src/VastLog.js'
-import type { VastMeasurement, VastMeasurementContext, VastMeasurementEvent } from '../src/VastMeasurement.js'
+import type { VastMeasurementAdapter, VastMeasurementV1, VastMeasurementContextV1, VastMeasurementEventV1 } from '../src/VastMeasurement.js'
 
 /**
  * A deterministic stage for `VastAdSession`: every input the session reads from
@@ -463,17 +463,19 @@ export class FakeContent implements VastContentPlayer {
   }
 }
 
-export class FakeMeasurement implements VastMeasurement {
+export class FakeMeasurement implements VastMeasurementV1 {
   readonly recorded: string[] = []
-  readonly contexts: VastMeasurementContext[] = []
+  readonly contexts: VastMeasurementContextV1[] = []
   readonly omidPartner = 'Kinodaran/1.0'
+  readonly verificationVendors = ['measure.test-omid']
+  isReady(): boolean { return true }
 
-  begin(context: VastMeasurementContext): void {
+  begin(context: VastMeasurementContextV1): void {
     this.contexts.push(context)
     this.recorded.push(`begin ${context.ad.id}`)
   }
 
-  record(event: VastMeasurementEvent): void {
+  record(event: VastMeasurementEventV1): void {
     this.recorded.push(measurementLabel(event))
   }
 
@@ -482,7 +484,7 @@ export class FakeMeasurement implements VastMeasurement {
   }
 }
 
-function measurementLabel(event: VastMeasurementEvent): string {
+function measurementLabel(event: VastMeasurementEventV1): string {
   switch (event.type) {
     case 'quartile':
       return `quartile ${event.event}`
@@ -529,8 +531,10 @@ export function kindLabel(kind: VastBeaconKind): string {
       return `error ${kind.error}`
     case 'verificationNotExecuted':
       return `verificationNotExecuted ${kind.reason}`
+    case 'viewable':
+    case 'notViewable':
     case 'viewUndetermined':
-      return 'viewUndetermined'
+      return kind.type
     case 'customClick':
       return 'customClick'
   }
@@ -559,7 +563,7 @@ export interface HarnessOptions {
   readonly pageVisible?: boolean
   /** Installed as `navigator.mediaSession` while the session is built. */
   readonly mediaSession?: FakeMediaSession
-  readonly measurement?: VastMeasurement
+  readonly measurement?: VastMeasurementAdapter
 }
 
 const live: Harness[] = []

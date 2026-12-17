@@ -4,7 +4,7 @@ import type { VastBeacon, VastBeaconKind } from './VastBeacon.js'
 import { VastError } from './VastError.js'
 import type { VastTick } from './VastTick.js'
 import { VastTrackingEvent } from './VastTrackingEvent.js'
-import { omidResource, VastNotExecutedReason } from './VastVerification.js'
+import { VastNotExecutedReason } from './VastVerification.js'
 
 /** Where each quartile falls, as a fraction of the creative, in the order they fire. */
 const QUARTILES: readonly (readonly [number, VastTrackingEvent])[] = [
@@ -29,29 +29,16 @@ export class VastTrackingEngine {
    */
   static readonly SEEK_TOLERANCE: number = 0.75
 
-  /**
-   * Fraction of the creative that counts as "played to the end". Declared
-   * `<Duration>` and real media length routinely differ by a fraction of a
-   * second, and the last tick rarely lands exactly on the final frame.
-   */
+  /** @deprecated Kept for existing clients. A percentage cannot establish a natural end. */
   static readonly COMPLETION_THRESHOLD: number = 0.97
 
-  /**
-   * How close to the end, in seconds, the engine will call the creative
-   * finished *by itself*, with no word from the player.
-   *
-   * A margin rather than a fraction, because the gap that matters is one
-   * tick and a tick is a fixed 200ms whether the creative runs ten seconds
-   * or sixty. A ratio held the wrong quantity constant: 0.97 stopped a
-   * thirty-second ad with nearly a second unplayed — usually where the logo
-   * is. {@link COMPLETION_THRESHOLD} asks a different question, whether enough of
-   * the creative was *watched*, and keeps its own value.
-   */
-  static readonly SELF_COMPLETION_MARGIN: number = 0.25
+  /** Maximum unsampled tail accepted on a natural end (200 ms clock and 100 ms jitter). */
+  static readonly SELF_COMPLETION_MARGIN: number = 0.3
 
   private _duration: number
   private _watched = 0
   private _isFinished = false
+  private _completed = false
 
   private readonly fired = new Set<VastTrackingEvent>()
   private readonly firedProgress = new Set<number>()
@@ -75,6 +62,10 @@ export class VastTrackingEngine {
     private readonly ad: VastAd,
     duration: number | null = null,
     private readonly measurementWillRun: boolean = false,
+    /** One semantic transition, independent of how many tracker URLs exist. */
+    private readonly onEvent?: (event: VastBeaconKind) => void,
+    /** The browser can distinguish a full-duration sample from an actual ended event. */
+    private readonly waitForEnd = false,
   ) {
     this._duration = duration ?? ad.linear.duration
     this.durationIsPinned = duration !== null
@@ -110,6 +101,11 @@ export class VastTrackingEngine {
     return this._isFinished
   }
 
+  /** Distinguishes a natural end from an error or a skip. */
+  get completed(): boolean {
+    return this._completed
+  }
+
   // MARK: - Input
 
   advance(tick: VastTick): VastBeacon[] {
@@ -134,12 +130,9 @@ export class VastTrackingEngine {
       beacons.push(...this.quartileBeacons())
       beacons.push(...this.progressBeacons())
 
-      const duration = this._duration
-      const selfCompletion = Math.max(
-        duration - VastTrackingEngine.SELF_COMPLETION_MARGIN,
-        duration * VastTrackingEngine.COMPLETION_THRESHOLD,
-      )
-      if (duration > 0 && this._watched >= selfCompletion) {
+      // A reported full-duration sample also works for clock-only users.
+      // A near-end sample, even 99%, can still be followed by a skip or a stall.
+      if (!this.waitForEnd && this._duration > 0 && this._watched >= this._duration) {
         beacons.push(...this.finish())
       }
     } finally {
@@ -172,26 +165,18 @@ export class VastTrackingEngine {
    */
   playbackDidReachEnd(): VastBeacon[] {
     if (this._isFinished) return []
-    const beacons = this.progressBeacons()
-    if (this._watched >= this._duration * VastTrackingEngine.COMPLETION_THRESHOLD) {
-      beacons.push(...this.fire('complete'))
+    // A 2 s clip often ends between the samples at 1.8 and 2 s. Conversely,
+    // even 97% of a long clip can leave seconds of playback unaccounted for.
+    if (!this.firedImpression || !(this._duration > 0 && this._watched >= this._duration * 0.75) ||
+        this._watched < this._duration - VastTrackingEngine.SELF_COMPLETION_MARGIN) {
+      return this.fail(VastError.MEDIA_FILE_DISPLAY_PROBLEM)
     }
-    this._isFinished = true
-    return beacons
+    this._watched = this._duration
+    return [...this.quartileBeacons(), ...this.progressBeacons(), ...this.finish()]
   }
 
-  /**
-   * Playback stopped advancing and is not going to resume.
-   *
-   * A creative that stalls *after* being watched through is finished, not
-   * broken. Reporting 402 for its last few frames would tell the ad server a
-   * delivered impression had failed.
-   */
+  /** A stalled playhead is never evidence of the final frame. */
   playbackDidStall(): VastBeacon[] {
-    if (this._isFinished) return []
-    if (this._duration > 0 && this._watched >= this._duration * VastTrackingEngine.COMPLETION_THRESHOLD) {
-      return this.playbackDidReachEnd()
-    }
     return this.fail(VastError.MEDIA_FILE_TIMEOUT)
   }
 
@@ -218,6 +203,7 @@ export class VastTrackingEngine {
   fail(error: VastError): VastBeacon[] {
     if (this._isFinished) return []
     this._isFinished = true
+    this.onEvent?.({ type: 'error', error })
     return this.ad.errors.map((url) => this.beacon({ type: 'error', error }, url))
   }
 
@@ -246,7 +232,12 @@ export class VastTrackingEngine {
       return
     }
     const elapsed = Math.max(0, tick.wallClock - previous.wallClock) * tick.rate
-    const reachable = this._watched + elapsed + VastTrackingEngine.SEEK_TOLERANCE
+    // A jump directly onto the last frame must not consume the normal
+    // seek tolerance to turn an unwatched tail into a completion.
+    const tolerance = tick.adTime >= this._duration - VastTrackingEngine.SELF_COMPLETION_MARGIN
+      ? Math.min(VastTrackingEngine.SELF_COMPLETION_MARGIN, this._duration * 0.25)
+      : VastTrackingEngine.SEEK_TOLERANCE
+    const reachable = this._watched + elapsed + tolerance
     if (tick.adTime > reachable) return
     this._watched = Math.max(this._watched, tick.adTime)
   }
@@ -255,6 +246,7 @@ export class VastTrackingEngine {
     const beacons: VastBeacon[] = []
     if (!this.firedImpression) {
       this.firedImpression = true
+      this.onEvent?.({ type: 'impression' })
       beacons.push(...this.ad.impressions.map((url) => this.beacon({ type: 'impression' }, url)))
       // Reported with the impression, not later: the vendor is deciding right
       // now whether this session counts as measured.
@@ -266,22 +258,13 @@ export class VastTrackingEngine {
     return beacons
   }
 
-  /**
-   * One beacon per tracker of every vendor whose code will not run.
-   *
-   * Reason 2 (`RESOURCE_LOAD_ERROR`) never originates here — only whoever tried
-   * to load a resource can report that, and by definition nothing tried.
-   */
+  /** A standalone engine with no adapter cannot run verification code. */
   private verificationsNotExecuted(): VastBeacon[] {
     if (this.measurementWillRun) return []
     const beacons: VastBeacon[] = []
     for (const verification of this.ad.adVerifications) {
-      const reason =
-        omidResource(verification) === null
-          ? VastNotExecutedReason.RESOURCE_NOT_SUPPORTED
-          : VastNotExecutedReason.NOT_EXECUTED
-      for (const url of verification.notExecutedTrackers) {
-        beacons.push(this.beacon({ type: 'verificationNotExecuted', reason }, url))
+      for (const url of new Set(verification.notExecutedTrackers)) {
+        beacons.push(this.beacon({ type: 'verificationNotExecuted', reason: VastNotExecutedReason.RESOURCE_NOT_SUPPORTED }, url))
       }
     }
     return beacons
@@ -314,10 +297,13 @@ export class VastTrackingEngine {
 
   private progressBeacons(): VastBeacon[] {
     const beacons: VastBeacon[] = []
+    const offsets = new Set<number>()
     this.ad.linear.progressEvents.forEach((event, index) => {
       const offset = skipOffsetSeconds(event.offset, this._duration)
       if (this._watched < offset || this.firedProgress.has(index)) return
       this.firedProgress.add(index)
+      if (!offsets.has(offset)) this.onEvent?.({ type: 'progress', offset })
+      offsets.add(offset)
       beacons.push(this.beacon({ type: 'progress', offset }, event.url))
     })
     return beacons
@@ -325,6 +311,7 @@ export class VastTrackingEngine {
 
   private finish(): VastBeacon[] {
     this._isFinished = true
+    this._completed = true
     return this.fire('complete')
   }
 
@@ -334,6 +321,7 @@ export class VastTrackingEngine {
       if (this.fired.has(event)) return []
       this.fired.add(event)
     }
+    this.onEvent?.({ type: 'tracking', event })
     const beacons: VastBeacon[] = []
     for (const equivalent of VastTrackingEvent.equivalents(event)) {
       for (const url of this.ad.linear.trackingEvents[equivalent] ?? []) {

@@ -73,6 +73,9 @@ export class VastAdPlayer {
    * seeks, each inside the tolerance, must not walk the ad forward.
    */
   private reachedTime = 0
+  private cancelFirstFrame: (() => void) | null = null
+  private presented = false
+  private playing = false
 
   /** Set while the element carries out the seek that undoes one; that seek is ours. */
   private restoring = false
@@ -181,6 +184,10 @@ export class VastAdPlayer {
     sound: { volume: number; muted: boolean },
     mimeType?: string,
   ): Promise<VastStartResult> {
+    this.cancelFirstFrame?.()
+    this.cancelFirstFrame = null
+    this.presented = false
+    this.playing = false
     this.listener = null
     this.releaseDash()
     this.listener = listener
@@ -202,7 +209,36 @@ export class VastAdPlayer {
       this.video.src = url
       this.video.load()
     }
+    // The compositor may present a low-frame-rate video's only frame before
+    // playing. Wait for both signals, in either order, for this exact load.
+    const video = this.video
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      try {
+        const handle = video.requestVideoFrameCallback(() => {
+          if (this.listener !== listener || video !== this.video) return
+          this.cancelFirstFrame = null
+          this.presented = true
+          this.startIfPresented()
+        })
+        this.cancelFirstFrame = () => video.cancelVideoFrameCallback?.(handle)
+      } catch {
+        // Some embedded browsers expose a stub for the compositor API.
+        this.presented = true
+      }
+    } else {
+      // Older browsers expose decoded data and playing. The session also
+      // requires an advancing clock before an impression can be reported.
+      this.presented = true
+    }
     return this.start()
+  }
+
+  private startIfPresented(): void {
+    const video = this.video
+    if (!this.source || !this.playing || !this.presented || this.startedSource === this.source ||
+        video.paused || video.ended || video.seeking || video.readyState < 2) return
+    this.startedSource = this.source
+    this.listener?.started()
   }
 
   private async attachDash(url: string, listener: VastAdPlayerListener): Promise<boolean> {
@@ -304,6 +340,10 @@ export class VastAdPlayer {
 
   /** Lets go of the creative, so the element stops buffering it. */
   unload(): void {
+    this.cancelFirstFrame?.()
+    this.cancelFirstFrame = null
+    this.presented = false
+    this.playing = false
     this.listener = null
     this.releaseDash()
     this.source = null
@@ -347,15 +387,13 @@ export class VastAdPlayer {
       current()?.loaded()
     })
     on('playing', () => {
-      if (!this.source) return
-      if (this.startedSource !== this.source) {
-        this.startedSource = this.source
-        if (this.loadedSource !== this.source) {
-          this.loadedSource = this.source
-          current()?.loaded()
-        }
-        current()?.started()
+      if (!this.source || this.startedSource === this.source) return
+      if (this.loadedSource !== this.source) {
+        this.loadedSource = this.source
+        current()?.loaded()
       }
+      this.playing = true
+      this.startIfPresented()
     })
     on('play', () => current()?.playbackChanged(true))
     on('pause', () => {

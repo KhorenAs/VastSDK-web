@@ -7,9 +7,8 @@ import { VastLog } from './VastLog.js'
  * Default transport: a plain `GET` per beacon, concurrently, with one retry —
  * and what fails is kept rather than lost.
  *
- * At-least-once delivery is safe by design: a VAST tracking URI carries its own
- * event identity, so a repeat is de-duplicated by the ad server rather than
- * double-counted. Anything that fails every attempt goes to
+ * Verification failures and viewability outcomes get one attempt and never
+ * enter persistent storage. Other failures go to
  * {@link VastBeaconQueue}, which persists it and hands it back on a later flush,
  * including after the page has been reloaded.
  *
@@ -51,7 +50,11 @@ export class VastFetchTransport implements VastBeaconTransport {
     // much as the queue's ration allows, which is one batch per interval for
     // the whole page, not the whole backlog with every beacon.
     const retries = this.queue?.takeForRetry() ?? []
-    await this.deliver([...retries, ...beacons.map((b) => ({ url: b.url, recordedMillis: null }))])
+    await this.deliver([...retries, ...beacons.map(({ url, kind }) => ({
+      url, recordedMillis: null,
+      once: kind.type === 'verificationNotExecuted' || kind.type === 'viewable' ||
+        kind.type === 'notViewable' || kind.type === 'viewUndetermined',
+    }))])
   }
 
   /** Sends the next retry batch, with no new beacon to carry it — at session start, say. */
@@ -71,8 +74,8 @@ export class VastFetchTransport implements VastBeaconTransport {
         // A first send gets its immediate retry; a queued one has had that
         // already, and one attempt per batch is what keeps a dead tracker's
         // backlog from doubling every flush.
-        const attempts = beacon.recordedMillis === null ? this.maxAttempts : 1
-        return (await this.send(beacon.url, attempts)) ? null : beacon
+        const attempts = !beacon.once && beacon.recordedMillis === null ? this.maxAttempts : 1
+        return (await this.send(beacon.url, attempts)) || beacon.once ? null : beacon
       }),
     )
     const undelivered = results.filter((beacon): beacon is Outgoing => beacon !== null)
@@ -200,6 +203,7 @@ export class VastHttpStatusError extends Error {
 }
 
 interface Outgoing {
+  readonly once?: boolean
   readonly url: string
   readonly recordedMillis: number | null
   readonly retries?: number

@@ -155,8 +155,7 @@ export interface VastUniversalAdId {
  * `<ViewableImpression>` (§3.6).
  *
  * Three outcomes, not one: the ad was viewable, it was not, or the player
- * could not tell. The third is the honest answer for a player with no
- * viewability measurement, and it is the one this SDK sends.
+ * could not tell. The session uses the third when no host result arrives.
  */
 export interface VastViewableImpression {
   readonly id: string | null

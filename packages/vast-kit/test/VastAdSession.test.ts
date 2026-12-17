@@ -1017,7 +1017,7 @@ describe('VastAdSession', () => {
       expect(h.snapshot.state).toEqual({ type: 'paused' })
     })
 
-    it('does not report a stop in the last half second as a pause', async () => {
+    it('honours a genuine pause and resume in the last half second', async () => {
       const h = harness({ documents: { [TAG]: inLine('a1') } })
       const { done } = await startPreroll(h)
       h.play(0, 9)
@@ -1026,12 +1026,15 @@ describe('VastAdSession', () => {
 
       h.ad.externalPause()
       await h.settle()
+      expect(h.snapshot.state.type).toBe('paused')
+      h.session.resume()
+      await h.settle()
+      expect(h.ad.paused).toBe(false)
       h.ad.reachEnd()
       await h.settle()
       await done
 
-      expect(h.reported).not.toContain('pause')
-      expect(h.reported[h.reported.length - 1]).toBe('complete')
+      expect(h.reported.slice(-3)).toEqual(['pause', 'resume', 'complete'])
     })
 
     it('ignores pause and resume outside a playing ad', async () => {
@@ -1144,7 +1147,7 @@ describe('VastAdSession', () => {
       expect(h.events).toContain('failed a1 402')
     })
 
-    it('treats a stall after the creative was watched through as its end, not a failure', async () => {
+    it('reports a late stall as a timeout even beyond 97%', async () => {
       const h = harness({ documents: { [TAG]: inLine({ id: 'a1', duration: '00:00:30' }) } })
       const { done } = await startPreroll(h)
       h.play(0, 29)
@@ -1154,9 +1157,9 @@ describe('VastAdSession', () => {
       await h.settle()
       const result = await done
 
-      expect(h.reported).not.toContain('error 402')
-      expect(h.reported).toContain('complete')
-      expect(result.outcome).toEqual({ type: 'completed' })
+      expect(h.reported).toContain('error 402')
+      expect(h.reported).not.toContain('complete')
+      expect(result.outcome).toEqual({ type: 'failed', error: 402 })
     })
 
     it('fails a creative that never shows a frame within mediaLoadTimeoutSeconds with 402', async () => {
@@ -1576,6 +1579,7 @@ describe('VastAdSession', () => {
 
       expect(measurement.recorded).toEqual([
         'begin a1',
+        'loaded',
         'impression',
         'start 10',
         'quartile firstQuartile',
@@ -1603,8 +1607,8 @@ describe('VastAdSession', () => {
       const unmeasured = harness({ documents: { [TAG]: inLine({ id: 'a1', verifications: VERIFICATION }) } })
       await startPreroll(unmeasured)
       unmeasured.play(0, 1)
-      expect(unmeasured.reported).toContain('verificationNotExecuted 3')
-      expect(unmeasured.transport.urlsFor('https://measure.test/')).toEqual(['https://measure.test/not-executed?reason=3'])
+      expect(unmeasured.reported).toContain('verificationNotExecuted 2')
+      expect(unmeasured.transport.urlsFor('https://measure.test/')).toEqual(['https://measure.test/not-executed?reason=2'])
     })
 
     it('finishes exactly once per begin, however each ad ends', async () => {
@@ -1635,13 +1639,13 @@ describe('VastAdSession', () => {
       expect(lifecycle).toEqual(['begin p1', 'finish', 'begin p2', 'finish', 'begin p3', 'finish'])
     })
 
-    it('is never begun for a creative that failed before its first frame', async () => {
+    it('closes the measurement session on failure before a first frame', async () => {
       const measurement = new FakeMeasurement()
       const h = harness({ documents: { [TAG]: inLine('a1') }, measurement })
       h.ad.failures.set(mediaUrl('a1'), MEDIA_ERR.SRC_NOT_SUPPORTED)
       await h.session.playBreak(TAG, { position: 'preroll' })
 
-      expect(measurement.recorded.filter((entry) => entry.startsWith('begin') || entry === 'finish')).toEqual([])
+      expect(measurement.recorded).toEqual(['begin a1', 'failed 401', 'finish'])
     })
   })
 

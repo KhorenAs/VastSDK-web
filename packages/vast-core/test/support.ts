@@ -63,8 +63,10 @@ export function label(beacon: VastBeacon): string {
       return `error ${kind.error}`
     case 'verificationNotExecuted':
       return `verificationNotExecuted ${kind.reason}`
+    case 'viewable':
+    case 'notViewable':
     case 'viewUndetermined':
-      return 'viewUndetermined'
+      return kind.type
     case 'customClick':
       return 'customClick'
   }

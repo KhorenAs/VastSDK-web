@@ -26,11 +26,9 @@ export type VastBeaconKind =
    * the reason is reported rather than withheld.
    */
   | { readonly type: 'verificationNotExecuted'; readonly reason: VastNotExecutedReason }
-  /**
-   * `<ViewUndetermined>` (§3.6): the response asked about viewability and
-   * this player cannot measure it. The same reasoning as above — silence
-   * would let a buyer treat an unmeasured impression as a measured one.
-   */
+  /** Exactly one outcome per measured impression (VAST §3.6). */
+  | { readonly type: 'viewable' }
+  | { readonly type: 'notViewable' }
   | { readonly type: 'viewUndetermined' }
   /**
    * `<CustomClick>` (§3.10.3): an interaction the host reported that opens

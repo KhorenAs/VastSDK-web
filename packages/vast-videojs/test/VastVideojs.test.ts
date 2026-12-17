@@ -26,6 +26,8 @@ class FakePlayer implements VideoJsPlayerLike {
   level = 0.6
   isMuted = false
   wantsAutoplay = false
+  fullscreen = false
+  isFullscreen(): boolean { return this.fullscreen }
   readonly classes = new Set<string>()
   readonly calls: string[] = []
   private readonly handlers = new Map<string, Set<(...args: unknown[]) => void>>()
@@ -468,5 +470,37 @@ describe('registerVastPlugin', () => {
     expect(registered!.name).toBe('vast')
     expect(player.element.contains(vast.session.adPlayer.layer)).toBe(true)
     expect(vast.overlay).toBeNull()
+  })
+})
+
+describe('Video.js measurement', () => {
+  it('retains the ad video across a content tech change and detaches on dispose', async () => {
+    vi.spyOn(HTMLMediaElement.prototype, 'canPlayType').mockReturnValue('maybe')
+    const player = fakePlayer()
+    const surfaceChanged = vi.fn()
+    const finish = vi.fn()
+    const vast = createVastVideojs(player, {
+      measurement: { isReady: () => true, begin() {}, record() {}, surfaceChanged, finish },
+      configuration: { clock: new ScriptedClock(), transport: new RecordingTransport() },
+    })
+    integrations.push(vast)
+    const media = new ScriptedMedia(vast.session.adPlayer.video)
+    const done = vast.session.playBreak({ xml: inLine('a1') })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    player.tech.replaceWith(document.createElement('video'))
+    surfaceChanged.mockClear()
+    player.trigger('techchange')
+    expect(surfaceChanged).toHaveBeenCalledWith(expect.objectContaining({
+      videoElement: media.video, slotElement: vast.session.adPlayer.layer,
+    }))
+    player.fullscreen = true
+    player.trigger('fullscreenchange')
+    expect(surfaceChanged).toHaveBeenLastCalledWith(expect.objectContaining({ playerState: 'fullscreen' }))
+    player.trigger('dispose')
+    expect(player.listeners('techchange')).toBe(0)
+    expect(player.listeners('fullscreenchange')).toBe(0)
+    expect(player.listeners('playerresize')).toBe(0)
+    expect(finish).toHaveBeenCalledTimes(1)
+    await done
   })
 })

@@ -6,6 +6,7 @@ import {
   type VastAdOverlayOptions,
   type VastBorrowedVideo,
   type VastConfiguration,
+  type VastMeasurementAdapter,
   type VastContentPlayer,
   type VastSameElementOptions,
 } from '@kinodaran/vast-kit'
@@ -33,6 +34,7 @@ export interface VideoJsPlayerLike {
   on(event: string, handler: (...args: unknown[]) => void): unknown
   off(event: string, handler: (...args: unknown[]) => void): unknown
   autoplay?(): unknown
+  isFullscreen?(): boolean
 }
 
 /** The class the player carries while a break is on screen, for a host's own CSS. */
@@ -67,6 +69,9 @@ export function videojsContent(player: VideoJsPlayerLike, options: VastSameEleme
   }
 
   return {
+    get fullscreen() {
+      return player.isFullscreen?.() === true
+    },
     get videoElement() {
       return contentVideo()
     },
@@ -168,6 +173,10 @@ function hushVideojs(video: HTMLVideoElement): () => void {
 /** `sameElementPiP` and `sameElementPiPForProtectedContent`: see `VastSameElementOptions`. */
 export interface VastVideojsOptions extends VastSameElementOptions {
   readonly configuration?: Partial<VastConfiguration>
+  /** An optional host adapter. A new presentation is opened for each pod member. */
+  readonly measurement?: VastMeasurementAdapter | null
+  /** Disable adapter callbacks, capability claims and measurement result URLs. Defaults to true. */
+  readonly measurementReportingEnabled?: boolean
   /** `false` for a host drawing its own ad UI (then set `skipPresentation: 'host'`). Default: the SDK's overlay. */
   readonly overlay?: boolean | VastAdOverlayOptions
 }
@@ -202,6 +211,8 @@ export function createVastVideojs(player: VideoJsPlayerLike, options: VastVideoj
       sameElementPiPForProtectedContent: options.sameElementPiPForProtectedContent,
     }),
     configuration: options.configuration,
+    measurement: options.measurement,
+    measurementReportingEnabled: options.measurementReportingEnabled,
   })
   const overlay =
     options.overlay === false
@@ -212,12 +223,15 @@ export function createVastVideojs(player: VideoJsPlayerLike, options: VastVideoj
   const gestures = ['click', 'touchend', 'keydown'] as const
   for (const gesture of gestures) container.addEventListener(gesture, prepare, { capture: true, passive: true })
 
+  const changes = ['fullscreenchange', 'playerresize', 'techchange']
+  for (const name of changes) player.on(name, session.refreshMeasurementSurface)
   let destroyed = false
   const destroy = (): void => {
     if (destroyed) return
     destroyed = true
     for (const gesture of gestures) container.removeEventListener(gesture, prepare, { capture: true })
     player.off('dispose', destroy)
+    for (const name of changes) player.off(name, session.refreshMeasurementSurface)
     overlay?.destroy()
     session.destroy()
   }

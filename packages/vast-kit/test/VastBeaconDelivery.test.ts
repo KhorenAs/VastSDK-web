@@ -211,6 +211,20 @@ describe('VastBeaconQueue', () => {
 // MARK: - The transport
 
 describe('VastFetchTransport', () => {
+  it('attempts measurement outcomes once and never persists them', async () => {
+    const queue = new VastBeaconQueue(new MemoryStorage())
+    const fetch = scriptedFetch(() => 'network')
+    const transport = new VastFetchTransport(queue, 2, 5000, fetch.impl)
+    const kinds: VastBeacon['kind'][] = [
+      { type: 'verificationNotExecuted', reason: 3 }, { type: 'viewable' },
+      { type: 'notViewable' }, { type: 'viewUndetermined' },
+    ]
+    await transport.fire([...kinds.map((kind) => ({ ...beacon(url(kind.type)), kind })), beacon(url('impression'))])
+    for (const { type } of kinds) expect(fetch.calls.filter((call) => call.url === url(type))).toHaveLength(1)
+    expect(fetch.calls.filter((call) => call.url === url('impression'))).toHaveLength(2)
+    expect(queue.drain()).toEqual([url('impression')])
+  })
+
   it('sends a no-cors, keepalive, credentialed GET that bypasses the cache', async () => {
     const fetch = scriptedFetch(() => 'answer')
     await new VastFetchTransport(new VastBeaconQueue(null), 2, 5000, fetch.impl).fire([beacon(url('impression'))])

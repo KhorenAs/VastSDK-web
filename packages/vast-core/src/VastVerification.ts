@@ -48,21 +48,14 @@ export interface VastVerificationResource {
  * `verificationNotExecuted` tracker's `[REASON]` macro.
  */
 export const VastNotExecutedReason = {
-  /**
-   * No resource this host could ever execute — executable-only, or a
-   * JavaScript resource for a framework other than OMID.
-   */
-  RESOURCE_NOT_SUPPORTED: 1,
-  /**
-   * A usable resource that failed to load or timed out. Only whoever tried
-   * to load it knows this, so the SDK never reports it on its own.
-   */
-  RESOURCE_LOAD_ERROR: 2,
-  /**
-   * A usable resource that nothing was asked to run — no measurement
-   * integration is configured.
-   */
-  NOT_EXECUTED: 3,
+  /** The publisher declined this vendor or resource. */
+  PUBLISHER_REJECTED: 1,
+  /** The player lacks a supported framework or language. */
+  RESOURCE_NOT_SUPPORTED: 2,
+  /** @deprecated Missing execution support uses the VAST 4.3 unsupported code. */
+  NOT_EXECUTED: 2,
+  /** An attempted load failed. Only the integration knows this. */
+  RESOURCE_LOAD_ERROR: 3,
 } as const
 
 export type VastNotExecutedReason = (typeof VastNotExecutedReason)[keyof typeof VastNotExecutedReason]
@@ -75,13 +68,18 @@ export function isOmidResource(resource: VastVerificationResource): boolean {
 /**
  * The resource an Open Measurement integration can actually use.
  *
- * `null` means nothing here is executable by an OMID host — an
- * `<ExecutableResource>`, or a JavaScript resource for some other framework.
- * That distinction is what separates `RESOURCE_NOT_SUPPORTED` from
- * `NOT_EXECUTED` when reporting.
+ * Choose the first absolute HTTPS JavaScript resource without credentials.
  */
 export function omidResource(verification: VastVerification): VastVerificationResource | null {
-  return verification.resources.find((r) => r.kind === 'javaScript' && isOmidResource(r)) ?? null
+  return verification.resources.find((resource) => {
+    if (resource.kind !== 'javaScript' || !isOmidResource(resource) || !/^https:\/\//i.test(resource.url)) return false
+    try {
+      const url = new URL(resource.url)
+      return Boolean(url.hostname) && !url.username && !url.password
+    } catch {
+      return false
+    }
+  }) ?? null
 }
 
 export function createVerification(

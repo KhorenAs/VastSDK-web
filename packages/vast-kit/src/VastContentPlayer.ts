@@ -14,6 +14,9 @@ export interface VastContentPlayer {
   /** The content element for handing off an already open Picture-in-Picture window. */
   readonly videoElement?: HTMLVideoElement | null
 
+  /** Full-window presentation supplied by a host skin outside the browser fullscreen API. */
+  readonly fullscreen?: boolean
+
   /**
    * Lend the content's element for a mid-roll while the content is in a PiP
    * window, or `null` to have the ad take the window over from its own

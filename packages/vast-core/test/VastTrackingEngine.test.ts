@@ -266,48 +266,42 @@ describe('VastTrackingEngine', () => {
 
   // MARK: - The end of the creative
 
-  /**
-   * What the engine cuts off the end of a creative is bounded by one tick, not by
-   * a fraction of the running time.
-   */
-  it('theCutAtTheEndIsWithinOneTickWhateverTheDuration', () => {
-    const interval = 0.2
-
-    for (const duration of [10.0, 30.0, 60.0]) {
+  it('waits for the actual end when the last tick is just short of the duration', () => {
+    for (const duration of [10, 30, 60]) {
       const engine = new VastTrackingEngine(makeAd(duration), duration)
-      let completedAt: number | null = null
-      let time = 0.0
-
-      while (time <= duration && completedAt === null) {
-        const fired = engine.advance({ adTime: time, duration, rate: 1, wallClock: time })
-        if (fired.some((beacon) => label(beacon) === 'complete')) completedAt = time
-        time += interval
+      for (let i = 0; i < duration * 5; i++) {
+        expect(engine.advance(tick(i / 5, i / 5)).map(label)).not.toContain('complete')
       }
-
-      expect(completedAt, `a ${Math.trunc(duration)}s creative never completed`).not.toBeNull()
-      expect(
-        duration - completedAt! <= interval + 0.001,
-        `a ${Math.trunc(duration)}s creative lost more than one tick of its ending`,
-      ).toBe(true)
+      expect(engine.playbackDidReachEnd().map(label)).toContain('complete')
     }
   })
 
-  /**
-   * A creative that stalls *after* being watched through is finished, not
-   * broken. Reporting 402 for its last frames would tell the ad server that a
-   * delivered impression had failed.
-   */
-  it('aStallPastTheWatchedThresholdCompletesRatherThanFailing', () => {
+  it('accepts the final unsampled interval of a short clip only on natural end', () => {
+    const engine = new VastTrackingEngine(makeAd(2), 2)
+    for (let step = 0; step <= 9; step++) engine.advance(tick(step / 5, step / 5))
+    expect(engine.completed).toBe(false)
+    expect(engine.playbackDidReachEnd().map(label)).toEqual(['complete'])
+    expect(engine.playbackDidReachEnd()).toEqual([])
+  })
+
+  it.each([19.99, 20])('does not accept a jump from 97% to %s seconds followed by ended', (target) => {
+    const engine = new VastTrackingEngine(makeAd(20), 20)
+    engine.advance(tick(0, 0))
+    engine.advance(tick(19.4, 19.4))
+    expect(engine.advance(tick(target, 19.41)).map(label)).not.toContain('complete')
+    expect(engine.playbackDidReachEnd().map(label)).toEqual(['error 405'])
+    expect(engine.completed).toBe(false)
+  })
+
+  it('a stall near the end cannot substitute for completion', () => {
     const engine = new VastTrackingEngine(makeAd(30.0), 30.0)
     engine.advance(tick(0, 0))
     for (let second = 1; second <= 29; second++) engine.advance(tick(second, second))
-    // Past `COMPLETION_THRESHOLD`, short of the margin the engine finishes on.
     engine.advance(tick(29.5, 29.5))
     expect(engine.isFinished).toBe(false)
 
     const beacons = engine.playbackDidStall().map(label)
-    expect(beacons, '29.5 of 30 seconds is a watched creative').toContain('complete')
-    expect(beacons).not.toContain('error 402')
+    expect(beacons).toEqual(['error 402'])
     expect(engine.isFinished).toBe(true)
   })
 
@@ -331,8 +325,8 @@ describe('VastTrackingEngine', () => {
       ).toBe(false)
     }
     const fired = engine.advance({ adTime: 1.96, duration: 2.0, rate: 1, wallClock: 1.96 })
-    expect(fired.filter((beacon) => label(beacon) === 'complete').length).toBe(1)
+    expect(fired.map(label)).not.toContain('complete')
     expect(engine.watched >= engine.duration * VastTrackingEngine.COMPLETION_THRESHOLD).toBe(true)
-    expect(engine.playbackDidReachEnd()).toEqual([])
+    expect(engine.playbackDidReachEnd().map(label)).toEqual(['complete'])
   })
 })

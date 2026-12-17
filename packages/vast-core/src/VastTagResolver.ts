@@ -44,6 +44,8 @@ export class VastTagResolver {
     private readonly maxDepth = 5,
     /** Per hop. A session that wants a bound on the whole chain imposes it around this call. */
     private readonly timeoutSeconds = 5,
+    /** Applied at each request, including relative Wrapper targets after resolution. */
+    private readonly prepareUrl: (url: string) => string = (url) => url,
   ) {}
 
   /** Resolves a tag URL, following Wrappers until an InLine response. */
@@ -79,6 +81,7 @@ export class VastTagResolver {
       throwIfAborted(signal)
       let xml: string
       try {
+        next = this.prepareUrl(next)
         xml = await this.loader.loadVast(next, this.timeoutSeconds, signal)
       } catch (cause) {
         // Cancellation is the caller leaving, not the redirect failing:

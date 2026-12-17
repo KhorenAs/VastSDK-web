@@ -111,8 +111,18 @@ export class VastAdOverlay {
         return { width: rect.width, height: rect.height }
       }),
     )
-    this.disposers.push(session.subscribe(() => this.render(session.getSnapshot())))
-    this.render(session.getSnapshot())
+    const render = (): void => {
+      this.render(session.getSnapshot())
+      session.refreshMeasurementSurface()
+    }
+    this.disposers.push(session.subscribe(render))
+    render()
+    this.disposers.push(
+      session.registerMeasurementControl(this.skipButton, 'videoControls'),
+      session.registerMeasurementControl(this.unmuteButton, 'videoControls'),
+      session.registerMeasurementControl(this.badge, 'other'),
+      session.registerMeasurementControl(this.learnMore, 'other'),
+    )
   }
 
   destroy(): void {
