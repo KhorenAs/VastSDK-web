@@ -30,12 +30,12 @@ The browser loads dash.js on demand when it selects a DASH ad.
 
 ### Installing
 
-Download all three packages from [VastSDK Web 0.3.0](https://github.com/KhorenAs/VastSDK-web/releases/tag/v0.3.0)
-and install them together. See the [measurement migration guide](docs/measurement.md)
-for the new observer API and verification codes.
+Download all three packages from [VastSDK Web 0.4.0](https://github.com/KhorenAs/VastSDK-web/releases/tag/v0.4.0)
+and install them together. Version 0.4.0 adds [video quality and startup fallback](#video-quality-and-startup-fallback).
+See the [measurement migration guide](docs/measurement.md) for the observer API and verification codes.
 
 ```bash
-npm install ./kinodaran-vast-core-0.3.0.tgz ./kinodaran-vast-kit-0.3.0.tgz ./kinodaran-vast-videojs-0.3.0.tgz
+npm install ./kinodaran-vast-core-0.4.0.tgz ./kinodaran-vast-kit-0.4.0.tgz ./kinodaran-vast-videojs-0.4.0.tgz
 ```
 
 To build the same three packages locally, run
@@ -103,7 +103,10 @@ film's own element and the window never moves:
 - It needs a film the element plays from a URL: a progressive file, or Safari's
   own HLS (Video.js's default there). A film behind a `MediaSource` cannot be
   given back to its element, so the ad uses its own element and Safari's window
-  makes its jump. A DASH creative is the same, and plays in the ad's own element.
+  makes its jump. A pod with a selected DASH creative uses the ad's own element.
+  If DASH is only a backup, the film keeps its PiP window. While using the
+  film's element the SDK skips DASH backups without counting them against
+  the retry limit.
 - DRM-protected content is lent only with `sameElementPiPForProtectedContent:
   true`: the licence is requested again for the film when it comes back,
   through whatever answered the first request. Check that against your licence
@@ -161,6 +164,54 @@ const requestBody = {
 }
 // Send requestBody to /serve/ad-request and pass the returned VAST XML to playBreak.
 ```
+
+### Video quality and startup fallback
+
+The session prefers native HLS on Safari and DASH on compatible MSE browsers.
+It checks progressive files against the browser's container and codec support,
+then ranks MP4 renditions by player size in device pixels, aspect fit, HTTPS and
+bitrate. A hidden mid-roll and later ads in a pod are checked again before they
+start. A URL is tried at most once per creative.
+
+Use the same optional settings in the Video.js adapter or in a standalone
+session. This example sets a 720p and 3 Mbps limit. Both limits default to
+`null`. The other values shown are the defaults.
+
+```ts
+import { VastAdSession, type VastMediaSelectionPolicy } from '@kinodaran/vast-kit'
+
+const mediaSelectionPolicy: VastMediaSelectionPolicy = {
+  preferAdaptiveStreaming: true,
+  automaticBandwidthDetection: true,
+  maximumBitrate: 3000, // kbps
+  maximumResolution: { width: 1280, height: 720 },
+  dataSaver: 'auto',
+  enableFallback: true,
+  maximumFallbackAttempts: 2,
+}
+const session = new VastAdSession({
+  container: playerBox,
+  configuration: { mediaSelectionPolicy },
+})
+```
+
+- When available, `navigator.connection.downlink` supplies a passive bandwidth
+  estimate. Selection uses 80% of that estimate. The SDK sends no speed test.
+  With no estimate it relies on the player and the VAST metadata.
+- Data Saver follows `navigator.connection.saveData` in `'auto'` mode. Override
+  it with `'on'` or `'off'`. It targets up to 854 × 480 pixels (rotated in
+  portrait) and 1,500 kbps for progressive files. A single larger file remains
+  eligible unless it exceeds an explicit limit.
+- Explicit limits exclude known oversized files. DASH evaluates individual
+  video representations, leaving audio alone. dash.js adapts to the size of the
+  player and the available bandwidth, with a 1,500 kbps preference in Data
+  Saver. Native HLS uses the browser's own adaptation. Only limits on declared
+  VAST metadata can be checked for native HLS or files with missing metadata.
+- Set `preferAdaptiveStreaming` to `false` to try progressive files first.
+  By default up to two additional URLs share the creative's original
+  `mediaLoadTimeoutSeconds` budget. Fallback stops at the first displayed
+  frame or an autoplay refusal. Retries keep the same measurement run and
+  tracking state. One exhausted creative reports one terminal error.
 
 ### Without Video.js
 

@@ -1,6 +1,7 @@
 import {
   VastError,
-  VastException,
+  mediaContainerType,
+  mediaSelectionTargets,
   createMediaCapabilities,
   VastMacroExpander,
   VastMediaFileSelector,
@@ -15,7 +16,6 @@ import {
   type VastBeacon,
   type VastBeaconKind,
   type VastMacroContext,
-  type VastMediaCapabilities,
   type VastMediaFile,
   type VastNotExecutedReason,
   type VastResourceLoader,
@@ -23,7 +23,7 @@ import {
   type VastTrackingEvent,
   type VastVerification,
 } from '@kinodaran/vast-core'
-import { VastAdPlayer, type VastAdPlayerListener } from './VastAdPlayer.js'
+import { VastAdPlayer, type VastAdPlayerListener, type VastDashOptions } from './VastAdPlayer.js'
 import {
   DEFAULT_CONFIGURATION,
   SINGLE_AD_POSITION,
@@ -50,7 +50,7 @@ import { VastMeasurementRun, measurementCapabilities } from './VastMeasurementRu
 import { VastMediaSessionLock } from './VastMediaSessionLock.js'
 import { VastPictureInPicture, isInPictureInPicture } from './VastPictureInPicture.js'
 import { vastStringsFor } from './VastStrings.js'
-import { DASH_MIME, HLS_MIMES, preferredWebVideoFormat, supportsDashPlayback } from './VastWebVideoFormats.js'
+import { browserNetworkHints, canPlayCodec, DASH_MIME, HLS_MIMES, preferredWebVideoFormat, supportsDashPlayback } from './VastWebVideoFormats.js'
 import { VastVideoClock } from './VastVideoClock.js'
 
 export interface VastAdSessionOptions {
@@ -88,6 +88,7 @@ export interface VastEnvironment {
   /** Whether this browser can decode a MIME type in a `<video>` element. */
   readonly canPlayType: (mimeType: string) => boolean
   readonly supportsDash: boolean
+  readonly networkHints?: () => { estimatedBandwidthKbps?: number | null; saveData?: boolean }
   /** Device pixels of the screen, for media selection before the container has a size. */
   readonly screenSize: () => { width: number; height: number } | null
   /** `[PAGEURL]` and `[DOMAIN]`. */
@@ -105,7 +106,8 @@ interface Slot {
   readonly index: number
   readonly ad: VastAd
   mediaFile: VastMediaFile
-  readonly mp4Fallback: VastMediaFile | null
+  readonly alternatives: readonly VastMediaFile[]
+  readonly dashOptions: VastDashOptions
   readonly engine: VastTrackingEngine
   readonly measurement: VastMeasurementRun
   stopObservingMedia?: () => void
@@ -404,15 +406,16 @@ export class VastAdSession {
     // for an ad on a hidden page, a film playing in a window the ad cannot
     // reach — Firefox's PiP, which has no API to reach it with — would freeze
     // there: the ad waits for the page, and the content refuses to play under it.
-    if (!blocking && !this.adCanBeSeen()) {
+    const waitedForVisibility = !blocking && !this.adCanBeSeen()
+    if (waitedForVisibility) {
       await this.adBecomesVisible()
       if (this.destroyed) return this.cancelled()
     }
     const film = this.content?.videoElement ?? null
     const filmWasPlaying = film !== null && !film.paused
     this.pauseContent()
-    // A pod plays in a lent element only if every creative can: dash.js would
-    // attach a MediaSource of its own to it.
+    // Only the selected files decide whether the pod can play in the film's
+    // element. An unused DASH backup must not move the PiP window.
     if (request.position === 'midroll' && slots.every((slot) => canPlayInLentElement(slot.mediaFile))) {
       // The film's own `pause` reaches the host's player first; from the
       // moment the element is lent, what it fires belongs to the ad.
@@ -423,7 +426,12 @@ export class VastAdSession {
     this.adPlayer.show()
     let started = 0
     for (let index = 0; index < slots.length && !this.destroyed; index++) {
-      let slot: Slot | null = slots[index]!
+      // A hidden tab or earlier pod member may have outlived this layout or connection.
+      // No measurement has begun for the pending creative yet.
+      const planned = slots[index]!
+      let slot: Slot | null = waitedForVisibility || index > 0
+        ? this.plan(planned.ad, planned.index) ?? this.substitute(index)
+        : planned
       while (slot && !this.destroyed) {
         if (this.borrowedVideo && !canPlayInLentElement(slot.mediaFile)) {
           await this.restoreBorrowedVideo()
@@ -488,32 +496,18 @@ export class VastAdSession {
       this.failUnplayed(ad, VastError.TRAFFICKING)
       return null
     }
-    let file: VastMediaFile
-    let mp4Fallback: VastMediaFile | null = null
-    try {
-      const files = ad.linear.mediaFiles
-      const capabilities = this.capabilities(files)
-      const preferred = preferredWebVideoFormat(this.environment.userAgent, this.environment.canPlayType, this.environment.supportsDash)
-      const adaptive = files.filter((media) => isAdaptiveMedia(media.mimeType))
-      const preferredFiles = adaptive.filter((media) => {
-        const type = media.mimeType.toLowerCase()
-        return capabilities.supportedMimeTypes.has(type) &&
-          (preferred === 'hls' ? HLS_MIMES.includes(type) : preferred === 'dash' && type === DASH_MIME)
-      })
-      const mp4 = adaptive.length ? files.filter((media) =>
-        media.mimeType.toLowerCase() === 'video/mp4' && capabilities.supportedMimeTypes.has('video/mp4')) : []
-      file = this.selector.select(preferredFiles.length ? preferredFiles : mp4.length ? mp4 : files, capabilities)
-      if (isAdaptiveMedia(file.mimeType) && mp4.length) mp4Fallback = this.selector.select(mp4, capabilities)
-    } catch (error) {
-      if (!(error instanceof VastException)) throw error
+    const { files, dashOptions } = this.selectMedia(ad.linear.mediaFiles)
+    const [mediaFile, ...alternatives] = files
+    if (!mediaFile) {
       this.failUnplayed(ad, VastError.NO_SUPPORTED_MEDIA_FILE)
       return null
     }
     const slot: Slot = {
       index,
       ad,
-      mediaFile: file,
-      mp4Fallback,
+      mediaFile,
+      alternatives,
+      dashOptions,
       // The run owns all verification and viewability outcomes, even when
       // no adapter exists. A bare tracking engine retains its standalone defaults.
       measurement: new VastMeasurementRun(ad, (beacons) => this.send(beacons, slot)),
@@ -698,44 +692,64 @@ export class VastAdSession {
       this.timeUntilSkip = null
       this.state = { type: 'loading' }
       this.publish()
-      const load = (file: VastMediaFile, fallback: VastMediaFile | null): void => {
+      // The host may decline to lend its element. Only after borrowing do we
+      // know which alternatives can play, and only those count toward the limit.
+      const alternatives = this.borrowedVideo ? slot.alternatives.filter(canPlayInLentElement) : slot.alternatives
+      const policy = this.configuration.mediaSelectionPolicy
+      const attempts = policy?.maximumFallbackAttempts ?? 2
+      const limit = policy?.enableFallback === false || !Number.isFinite(attempts) ? 0 : Math.max(0, Math.floor(attempts))
+      const timeout = this.configuration.mediaLoadTimeoutSeconds
+      const now = this.environment.uptimeSeconds
+      const deadline = timeout > 0 ? now() + timeout : Infinity
+      const load = (file: VastMediaFile, attempt: number): void => {
+        const current = () => !this.destroyed && !slot.finished && slot.mediaFile === file
+        if (!current()) return
+        const next = attempt < limit ? alternatives[attempt] : undefined
         const failed = (error: VastError): void => {
-          if (slot.finished || slot.mediaFile !== file) return
-          if (!slot.started && fallback) {
+          if (!current()) return
+          if (!slot.started && next && now() < deadline) {
             this.clearLoadTimer(slot)
+            // Invalidate this listener before unloading. A late rejection or a
+            // queued frame must never advance the newly selected rendition.
+            slot.mediaFile = next
             this.adPlayer.unload()
-            slot.mediaFile = fallback
-            load(fallback, null)
+            load(next, attempt + 1)
             return
           }
           this.slotFailed(slot, error)
         }
         const listener: VastAdPlayerListener = {
-          loaded: () => this.slotPrepared(slot),
-          started: () => this.slotStarted(slot, total),
-          playbackChanged: (wants) => this.notePlayback(slot, wants),
-          ended: () => this.slotLeft(slot, true),
+          loaded: () => { if (current()) this.slotPrepared(slot) },
+          started: () => { if (current() && !slot.started) this.slotStarted(slot, total) },
+          playbackChanged: (wants) => { if (current()) this.notePlayback(slot, wants) },
+          ended: () => {
+            if (!current()) return
+            if (slot.started) this.slotLeft(slot, true)
+            else failed(VastError.MEDIA_FILE_DISPLAY_PROBLEM)
+          },
           failed,
         }
-        const timeout = this.configuration.mediaLoadTimeoutSeconds
         if (timeout > 0) {
+          // Leave half of the remaining time to backups when the network hangs.
+          const remainingMs = Math.max(0, deadline - now()) * 1000
           slot.loadTimer = setTimeout(() => {
             if (!slot.started) failed(VastError.MEDIA_FILE_TIMEOUT)
-          }, timeout * 1000)
+          }, next ? remainingMs / 2 : remainingMs)
         }
         const volume = this.content?.volume ?? 1
-        void this.adPlayer.load(file.url, listener, { volume, muted: this.isMuted }, file.mimeType).then((result) => {
-          if (slot.finished || slot.mediaFile !== file) return
+        void this.adPlayer.load(file.url, listener, { volume, muted: this.isMuted }, file.mimeType, slot.dashOptions).then((result) => {
+          if (!current()) return
           if (result === 'mutedByPolicy') {
             this.isMuted = true
             this.mutedByAutoplayPolicy = true
             this.publish()
           } else if (result === 'refused') {
+            // Switching files cannot change the page's autoplay policy.
             this.slotFailed(slot, VastError.MEDIA_FILE_DISPLAY_PROBLEM)
           }
-        })
+        }, () => failed(VastError.MEDIA_FILE_DISPLAY_PROBLEM))
       }
-      load(slot.mediaFile, slot.mp4Fallback)
+      load(slot.mediaFile, 0)
     })
   }
 
@@ -805,7 +819,7 @@ export class VastAdSession {
 
     const video = this.adPlayer.video
     // dash.js attaches a MediaSource URL to the element. Tracking macros still use the manifest URL.
-    const playbackUrl = slot.mediaFile.mimeType.toLowerCase() === DASH_MIME
+    const playbackUrl = mediaContainerType(slot.mediaFile.mimeType) === DASH_MIME
       ? video.currentSrc || video.src : slot.mediaFile.url
     const clock = this.configuration.clock ?? new VastVideoClock(video, playbackUrl)
     slot.clock = clock
@@ -1251,21 +1265,37 @@ export class VastAdSession {
    * files. The container is the player's box, so asking it is asking the right
    * thing; the whole screen is only the fallback for before it has been laid out.
    */
-  private capabilities(files: readonly VastMediaFile[]): VastMediaCapabilities {
+  private selectMedia(files: readonly VastMediaFile[]): { files: VastMediaFile[]; dashOptions: VastDashOptions } {
     const size = this.containerPixels() ?? this.environment.screenSize() ?? { width: 1280, height: 720 }
+    const { userAgent, canPlayType, supportsDash, networkHints } = this.environment
+    const policy = this.configuration.mediaSelectionPolicy ?? {}
+    const nativeHls = HLS_MIMES.some(canPlayType)
+    const preferred = preferredWebVideoFormat(userAgent, canPlayType, supportsDash)
     const supported = new Set<string>()
-    for (const file of files) {
-      const type = file.mimeType.toLowerCase()
-      const playable = type === DASH_MIME ? this.environment.supportsDash :
-        HLS_MIMES.includes(type) ? HLS_MIMES.some(this.environment.canPlayType) : this.environment.canPlayType(file.mimeType)
-      if (playable) supported.add(type)
-    }
-    return createMediaCapabilities({
-      width: size.width,
-      height: size.height,
-      supportedMimeTypes: supported,
-      supportsStreaming: this.environment.supportsDash || HLS_MIMES.some(this.environment.canPlayType),
+    const playable = files.filter((file) => {
+      const type = mediaContainerType(file.mimeType)
+      const allowed = type === DASH_MIME ? supportsDash : HLS_MIMES.includes(type) ? nativeHls : canPlayType(file.mimeType)
+      if (!allowed || !canPlayCodec(type, file.codec, canPlayType)) return false
+      supported.add(type)
+      return true
     })
+    const capabilities = createMediaCapabilities({
+      ...size,
+      ...networkHints?.(),
+      preferredAdaptiveMimeTypes: new Set(preferred === 'hls' ? HLS_MIMES : preferred === 'dash' ? [DASH_MIME] : []),
+      supportedMimeTypes: supported,
+      supportsStreaming: supportsDash || nativeHls,
+    })
+    const targets = mediaSelectionTargets(capabilities, policy)
+    return {
+      files: this.selector.rank(playable, capabilities, policy),
+      dashOptions: {
+        maximumResolution: policy.maximumResolution,
+        maximumBitrate: policy.maximumBitrate,
+        initialBitrate: targets.preferredBitrate,
+        saveData: targets.saveData,
+      },
+    }
   }
 
   private containerPixels(): { width: number; height: number } | null {
@@ -1484,18 +1514,13 @@ function shallowEqual(a: VastAdSnapshot, b: VastAdSnapshot): boolean {
   return keys.every((key) => a[key] === b[key])
 }
 
-function isAdaptiveMedia(mimeType: string): boolean {
-  const type = mimeType.toLowerCase()
-  return type === DASH_MIME || HLS_MIMES.includes(type)
-}
-
 /**
  * Whether a creative plays from its URL alone, as a lent element needs:
  * anything but DASH. An HLS creative is chosen only where the browser plays
  * HLS itself — the place a lent element is wanted most, Safari.
  */
 function canPlayInLentElement(file: VastMediaFile): boolean {
-  return file.mimeType.toLowerCase() !== DASH_MIME
+  return mediaContainerType(file.mimeType) !== DASH_MIME
 }
 
 /** Settles on the next `type` event at `target`, heard after everyone already listening, or after `timeoutMs`. */
@@ -1532,6 +1557,7 @@ function defaultEnvironment(configuration: VastConfiguration): VastEnvironment {
       return probe.canPlayType(mimeType) !== ''
     },
     supportsDash: supportsDashPlayback(),
+    networkHints: browserNetworkHints,
     screenSize: () => {
       if (typeof screen === 'undefined') return null
       const ratio = typeof devicePixelRatio === 'number' && devicePixelRatio > 0 ? devicePixelRatio : 1

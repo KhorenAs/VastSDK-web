@@ -1,3 +1,4 @@
+export type { VastMediaSelectionPolicy } from '@kinodaran/vast-core'
 export * from './VastAdOverlay.js'
 export * from './VastAdPlayer.js'
 export * from './VastAdSession.js'

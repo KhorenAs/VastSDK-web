@@ -1,6 +1,6 @@
 {
   "name": "@kinodaran/vast-core",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "VAST 4.3 parsing, wrapper chains, macros and tracking, in pure TypeScript. No player, no network, no rendering.",
   "license": "MIT",
   "type": "module",

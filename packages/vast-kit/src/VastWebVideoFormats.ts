@@ -29,3 +29,22 @@ export function webVideoFormats(): VastWebVideoFormat[] {
   )
   return preferred ? [preferred, 'mp4'] : ['mp4']
 }
+
+/** Network Information is optional. Reading the current estimate never starts a transfer. */
+export function browserNetworkHints(): { estimatedBandwidthKbps: number | null; saveData: boolean } {
+  const connection = typeof navigator === 'undefined' ? undefined :
+    (navigator as Navigator & { connection?: { downlink?: number; saveData?: boolean } }).connection
+  const speed = connection?.downlink
+  return {
+    estimatedBandwidthKbps: speed && Number.isFinite(speed) && speed > 0 ? speed * 1000 : null,
+    saveData: connection?.saveData === true,
+  }
+}
+
+/** Only probe RFC 6381 strings. Descriptive labels like H.264 carry no profile information. */
+export function canPlayCodec(type: string, codec: string | null, probe: (mime: string) => boolean): boolean {
+  if (!codec || type === DASH_MIME || HLS_MIMES.includes(type)) return true
+  const codecs = codec.split(',').map((part) => part.trim())
+  if (!codecs.every((value) => /^(?:(?:avc1|avc3|av01|vp09|hvc1|hev1|mp4a|mp4v)(?:\.[a-z0-9]+)+|vp8|vp9|opus|vorbis)$/i.test(value))) return true
+  return probe(type + '; codecs="' + codecs.join(', ') + '"')
+}

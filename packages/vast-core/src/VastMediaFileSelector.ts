@@ -1,6 +1,18 @@
 import type { VastMediaFile } from './VastAd.js'
 import { VastError, VastException } from './VastError.js'
 
+/** Optional session settings. All bitrates in the public API are in kbps. */
+export interface VastMediaSelectionPolicy {
+  readonly preferAdaptiveStreaming?: boolean
+  readonly automaticBandwidthDetection?: boolean
+  readonly maximumBitrate?: number | null
+  readonly maximumResolution?: { readonly width: number; readonly height: number } | null
+  readonly dataSaver?: 'auto' | 'on' | 'off'
+  readonly enableFallback?: boolean
+  /** Additional distinct URLs before the first frame. Defaults to two. */
+  readonly maximumFallbackAttempts?: number
+}
+
 /**
  * What the player can take, as {@link VastMediaFileSelector.select} weighs it.
  * Build one with {@link createMediaCapabilities}, which supplies the defaults.
@@ -10,26 +22,22 @@ export interface VastMediaCapabilities {
   readonly width: number
   readonly height: number
   /**
-   * Container types the player can decode, lower-case. Files outside this set
+   * Lowercase container types or exact MIME types with codecs. Files outside this set
    * are rejected outright — playing them would produce error 403 anyway.
    */
   readonly supportedMimeTypes: ReadonlySet<string>
   /** Soft ceiling in kbps. Higher-bitrate files rank lower but stay eligible. */
   readonly preferredBitrate: number | null
-  /** `false` where the player has no HLS pipeline — neither native HLS nor MSE with hls.js. */
+  /** Passive network estimate in kbps, when the browser exposes it. */
+  readonly estimatedBandwidthKbps?: number | null
+  readonly saveData?: boolean
+  /** Manifest types to prefer ahead of progressive files on this platform. */
+  readonly preferredAdaptiveMimeTypes?: ReadonlySet<string>
+  /** Whether the player can consume streaming deliveries. */
   readonly supportsStreaming: boolean
 }
 
-/**
- * What a `<video>` element plays given an HLS pipeline: native in Safari, MSE
- * with hls.js elsewhere. The same set the Android SDK defaults to, so the SDKs
- * choose alike from the same response; a host that knows its browser better
- * passes what `canPlayType` says instead.
- *
- * QuickTime is left out although the Apple SDK lists it: browsers read some
- * `.mov` files and not others, and a creative that is chosen and then fails
- * costs a 405 where refusing it would have let an `.mp4` alternative play.
- */
+/** Baseline containers for standalone core users. VastKit probes the actual browser. */
 export const WEB_DEFAULT_MIME_TYPES: ReadonlySet<string> = new Set([
   'video/mp4',
   'video/x-m4v',
@@ -44,44 +52,93 @@ export type VastMediaCapabilitiesInit = Partial<VastMediaCapabilities> &
 
 export function createMediaCapabilities(init: VastMediaCapabilitiesInit): VastMediaCapabilities {
   return {
-    width: init.width,
-    height: init.height,
+    ...init,
     supportedMimeTypes: init.supportedMimeTypes ?? WEB_DEFAULT_MIME_TYPES,
     preferredBitrate: init.preferredBitrate ?? null,
     supportsStreaming: init.supportsStreaming ?? true,
   }
 }
 
-/**
- * Picks the `<MediaFile>` best suited to the current device.
- *
- * Selection is a ranking rather than a filter wherever the spec allows it: an ad
- * with only one media file should still play even if its resolution or bitrate
- * is a poor fit, because a no-fill costs the advertiser a delivery while a
- * slightly-too-large file costs a little bandwidth.
- */
-export class VastMediaFileSelector {
-  /** @throws {VastException} with {@link VastError.NO_SUPPORTED_MEDIA_FILE} (403) when nothing is playable. */
-  select(files: readonly VastMediaFile[], capabilities: VastMediaCapabilities): VastMediaFile {
-    let best: VastMediaFile | null = null
-    let bestCost = Infinity
-    for (const file of files) {
-      if (!playable(file, capabilities)) continue
-      const fileCost = cost(file, capabilities)
-      // The first of equal costs wins, so the response's own order decides a tie.
-      if (best === null || fileCost < bestCost) {
-        best = file
-        bestCost = fileCost
-      }
-    }
-    if (best === null) throw new VastException(VastError.NO_SUPPORTED_MEDIA_FILE)
-    return best
+/** Container name without optional parameters such as codecs. */
+export function mediaContainerType(mimeType: string): string {
+  return mimeType.split(';', 1)[0]!.trim().toLowerCase()
+}
+
+const DASH = 'application/dash+xml'
+const ADAPTIVE = new Set([DASH, 'application/x-mpegurl', 'application/vnd.apple.mpegurl'])
+
+/** Data Saver and network estimates guide selection without excluding the only playable file. */
+export function mediaSelectionTargets(capabilities: VastMediaCapabilities, policy: VastMediaSelectionPolicy = {}) {
+  const saveData = policy.dataSaver === 'on' ||
+    ((policy.dataSaver ?? 'auto') === 'auto' && capabilities.saveData === true)
+  const { width, height, estimatedBandwidthKbps } = capabilities
+  const portrait = height > width
+  const maxWidth = saveData ? (portrait ? 480 : 854) : Infinity
+  const maxHeight = saveData ? (portrait ? 854 : 480) : Infinity
+  const bandwidth = policy.automaticBandwidthDetection !== false && estimatedBandwidthKbps &&
+    Number.isFinite(estimatedBandwidthKbps) && estimatedBandwidthKbps > 0 ? estimatedBandwidthKbps * 0.8 : Infinity
+  const ceiling = Math.min(capabilities.preferredBitrate ?? Infinity, bandwidth, saveData ? 1500 : Infinity)
+  return {
+    width: Math.max(1, Math.min(width, maxWidth, policy.maximumResolution?.width ?? Infinity)),
+    height: Math.max(1, Math.min(height, maxHeight, policy.maximumResolution?.height ?? Infinity)),
+    preferredBitrate: Number.isFinite(ceiling) ? Math.max(1, Math.floor(ceiling)) : null,
+    saveData,
   }
 }
 
-function playable(file: VastMediaFile, capabilities: VastMediaCapabilities): boolean {
-  if (!capabilities.supportedMimeTypes.has(file.mimeType.toLowerCase())) return false
-  if (file.delivery === 'streaming' && !capabilities.supportsStreaming) return false
+/** Ranks the media of one linear creative. */
+export class VastMediaFileSelector {
+  /** @throws {VastException} with {@link VastError.NO_SUPPORTED_MEDIA_FILE} (403) when nothing is playable. */
+  select(files: readonly VastMediaFile[], capabilities: VastMediaCapabilities, policy?: VastMediaSelectionPolicy): VastMediaFile {
+    const best = this.rank(files, capabilities, policy)[0]
+    if (!best) throw new VastException(VastError.NO_SUPPORTED_MEDIA_FILE)
+    return best
+  }
+
+  /** Ordered playable alternatives, one entry per URL. Ties retain VAST order even on older TVs. */
+  rank(files: readonly VastMediaFile[], capabilities: VastMediaCapabilities, policy: VastMediaSelectionPolicy = {}): VastMediaFile[] {
+    const targets = mediaSelectionTargets(capabilities, policy)
+    const preferred = capabilities.preferredAdaptiveMimeTypes ?? ADAPTIVE
+    const ranked = files.filter((file) => playable(file, capabilities, policy)).map((file, index) => {
+      const type = mediaContainerType(file.mimeType)
+      const adaptive = ADAPTIVE.has(type)
+      const tier = adaptive
+        ? (policy.preferAdaptiveStreaming !== false && preferred.has(type) ? 0 : 3)
+        : (type === 'video/mp4' || type === 'video/x-m4v' ? 1 : 2)
+      // A manifest's size can describe its largest rendition. The player chooses a track.
+      const transport = file.url.toLowerCase().startsWith('https:') ? 0 : CLEARTEXT_COST
+      return { file, tier, index, score: transport + (adaptive ? 0 : cost(file, targets)) }
+    })
+    ranked.sort((a, b) => a.tier - b.tier || a.score - b.score || a.index - b.index)
+    const seen = new Set<string>()
+    const results: VastMediaFile[] = []
+    for (const { file } of ranked) {
+      if (seen.has(file.url)) continue
+      seen.add(file.url)
+      results.push(file)
+    }
+    // Try a different delivery path before a second copy of the same manifest.
+    if (ranked[0]?.tier === 0) {
+      const mp4 = results.findIndex((file) => mediaContainerType(file.mimeType) === 'video/mp4')
+      if (mp4 > 1) results.splice(1, 0, results.splice(mp4, 1)[0]!)
+    }
+    return results
+  }
+}
+
+function playable(file: VastMediaFile, capabilities: VastMediaCapabilities, policy: VastMediaSelectionPolicy): boolean {
+  const type = mediaContainerType(file.mimeType)
+  if (!file.url.trim()) return false
+  const supported = capabilities.supportedMimeTypes
+  if (!supported.has(type) && !supported.has(file.mimeType.trim().toLowerCase())) return false
+  if ((file.delivery === 'streaming' || ADAPTIVE.has(type)) && !capabilities.supportsStreaming) return false
+  // DASH exposes individual representations to the player. Its top-level dimensions
+  // may describe the largest variant even when a lower one fits the limit.
+  if (type === DASH) return true
+  const size = policy.maximumResolution
+  if (size && ((file.width ?? 0) > size.width || (file.height ?? 0) > size.height)) return false
+  if (policy.maximumBitrate != null &&
+      Math.max(file.bitrate ?? 0, file.maxBitrate ?? 0, file.minBitrate ?? 0) > policy.maximumBitrate) return false
   return true
 }
 
@@ -89,7 +146,7 @@ function playable(file: VastMediaFile, capabilities: VastMediaCapabilities): boo
  * Lower is better. Resolution dominates because upscaling a small creative is
  * the most visible defect; bitrate breaks ties.
  */
-function cost(file: VastMediaFile, capabilities: VastMediaCapabilities): number {
+function cost(file: VastMediaFile, capabilities: ReturnType<typeof mediaSelectionTargets>): number {
   let score = 0
 
   const width = file.width !== null && file.width > 0 ? file.width : null
@@ -101,31 +158,26 @@ function cost(file: VastMediaFile, capabilities: VastMediaCapabilities): number 
     // Being too small is penalised roughly twice as hard as being too large,
     // since the player can downscale cleanly but not invent detail.
     score += ratio >= 1 ? ratio - 1 : (1 - ratio) * 2
+    // Fraction of the player left empty when the video is fitted without cropping.
+    score += 1 - Math.min(widthRatio, heightRatio) / ratio
   } else {
     // Undeclared dimensions are common and are not disqualifying, but a file
     // that states its size is a safer pick when one exists.
     score += UNDECLARED_SIZE_COST
   }
 
-  // A page served over https will not load http media: browsers block mixed
-  // content, or upgrade the request and fail it when no https copy answers. A
-  // response offering both renditions would otherwise have the http one chosen
-  // and then fail as a media error. Small, so it only decides between otherwise
-  // equal files.
-  if (file.url.substring(0, 6).toLowerCase() !== 'https:') score += CLEARTEXT_COST
-
   const ceiling = capabilities.preferredBitrate
   const bitrate = effectiveBitrate(file)
   if (ceiling !== null && bitrate !== null) {
     const ratio = bitrate / Math.max(ceiling, 1)
-    score += ratio > 1 ? ratio - 1 : 0
+    score += ratio > 1 ? (ratio - 1) * 2 : 0
   }
   return score
 }
 
 /** VAST 4 lets a file declare a range instead of a single bitrate. */
 function effectiveBitrate(file: VastMediaFile): number | null {
-  if (file.bitrate !== null) return file.bitrate
+  if (file.bitrate !== null && file.bitrate > 0) return file.bitrate
   const minimum = file.minBitrate
   const maximum = file.maxBitrate
   if (minimum === null || maximum === null) return minimum ?? maximum

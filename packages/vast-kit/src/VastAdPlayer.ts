@@ -1,8 +1,36 @@
-import { VastError } from '@kinodaran/vast-core'
+import { mediaContainerType, VastError, type VastMediaSelectionPolicy } from '@kinodaran/vast-core'
 import type { MediaPlayerClass } from 'dashjs'
 import { setSourceQuietly } from './VastLentVideo.js'
 import { VastLog } from './VastLog.js'
 import { DASH_MIME } from './VastWebVideoFormats.js'
+
+/** Hints for the manifest player. Explicit limits also filter advertised video tracks. */
+export interface VastDashOptions extends Pick<VastMediaSelectionPolicy, 'maximumResolution' | 'maximumBitrate'> {
+  readonly initialBitrate?: number | null
+  readonly saveData?: boolean
+}
+
+function configureDash(player: MediaPlayerClass, options: VastDashOptions): void {
+  const { maximumResolution: size, maximumBitrate, initialBitrate, saveData } = options
+  const ceiling = Math.min(maximumBitrate ?? Infinity, saveData ? 1500 : Infinity)
+  player.updateSettings({
+    streaming: {
+      abr: {
+        limitBitrateByPortal: true,
+        usePixelRatioInLimitBitrateByPortal: true,
+        ...(Number.isFinite(ceiling) && { maxBitrate: { video: ceiling } }),
+        ...(initialBitrate != null && { initialBitrate: { video: Math.min(initialBitrate, ceiling) } }),
+      },
+    },
+  })
+  if (size || maximumBitrate != null) {
+    player.registerCustomCapabilitiesFilter((track) => {
+      if (!track.mimeType?.startsWith('video/') && !(track.width > 0 || track.height > 0)) return true
+      if (size && (track.width > size.width || track.height > size.height)) return false
+      return maximumBitrate == null || !(track.bandwidth > maximumBitrate * 1000)
+    })
+  }
+}
 
 /** What the ad element tells the session about the creative it was handed. */
 export interface VastAdPlayerListener {
@@ -183,6 +211,7 @@ export class VastAdPlayer {
     listener: VastAdPlayerListener,
     sound: { volume: number; muted: boolean },
     mimeType?: string,
+    dashOptions: VastDashOptions = {},
   ): Promise<VastStartResult> {
     this.cancelFirstFrame?.()
     this.cancelFirstFrame = null
@@ -200,8 +229,13 @@ export class VastAdPlayer {
     this.video.playbackRate = 1
     this.video.muted = sound.muted
     this.video.volume = clamp(sound.volume)
-    if (mimeType?.toLowerCase() === DASH_MIME) {
-      if (!await this.attachDash(url, listener) || this.listener !== listener) return 'interrupted'
+    if (mimeType && mediaContainerType(mimeType) === DASH_MIME) {
+      const ready = !this.borrowedVideo && await this.attachDash(url, listener, dashOptions)
+      if (this.listener !== listener) return 'interrupted'
+      if (!ready) {
+        listener.failed(VastError.MEDIA_FILE_DISPLAY_PROBLEM)
+        return 'interrupted'
+      }
     } else if (this.borrowedVideo) {
       // Quietly: the player that lent the element must not take the ad for its own source.
       setSourceQuietly(this.video, url)
@@ -241,33 +275,36 @@ export class VastAdPlayer {
     this.listener?.started()
   }
 
-  private async attachDash(url: string, listener: VastAdPlayerListener): Promise<boolean> {
+  private async attachDash(url: string, listener: VastAdPlayerListener, options: VastDashOptions): Promise<boolean> {
     try {
       const { MediaPlayer } = await import('dashjs')
-      if (this.listener !== listener) return false
+      // The host can lend its element while the dynamic import is pending.
+      if (this.listener !== listener || this.borrowedVideo) return false
       const player = MediaPlayer().create()
       this.dashPlayer = player
+      configureDash(player, options)
       const events = MediaPlayer.events
       return await new Promise<boolean>((resolve) => {
         const ready = () => {
           player.off(events.STREAM_INITIALIZED, ready)
           this.cancelDashLoad = null
-          resolve(true)
+          // An audio adaptation may survive after every video track was excluded.
+          resolve(player.getTracksFor('video').length > 0)
         }
         this.cancelDashLoad = () => resolve(false)
         player.on(events.STREAM_INITIALIZED, ready)
         player.on(events.ERROR, () => {
-          // Let dash.js finish dispatching before a fallback destroys this instance.
-          queueMicrotask(() => {
+          // dash.js completes stream activation through promise continuations after
+          // ERROR. Destroying it in a microtask can clear its active stream too early.
+          setTimeout(() => {
             if (this.listener === listener && this.dashPlayer === player) {
               listener.failed(VastError.MEDIA_FILE_DISPLAY_PROBLEM)
             }
-          })
+          }, 0)
         })
-        player.initialize(this.video, url, false)
+        player.initialize(this.ownedVideo, url, false)
       })
     } catch {
-      if (this.listener === listener) listener.failed(VastError.MEDIA_FILE_DISPLAY_PROBLEM)
       return false
     }
   }

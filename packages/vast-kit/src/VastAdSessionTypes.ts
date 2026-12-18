@@ -3,6 +3,7 @@ import type {
   VastBeaconKind,
   VastError,
   VastMacroValues,
+  VastMediaSelectionPolicy,
   VastResourceLoader,
   VastTick,
 } from '@kinodaran/vast-core'
@@ -152,6 +153,8 @@ export interface VastConfiguration {
    * Media3 load-error timeout to lean on, so the session keeps its own.
    */
   readonly mediaLoadTimeoutSeconds: number
+  /** Selection and fallback for one Linear creative. All attempts share mediaLoadTimeoutSeconds. */
+  readonly mediaSelectionPolicy?: VastMediaSelectionPolicy
   readonly skipPresentation: VastSkipPresentation
   readonly clickPresentation: VastClickPresentation
   readonly mediaSession: VastMediaSessionPolicy

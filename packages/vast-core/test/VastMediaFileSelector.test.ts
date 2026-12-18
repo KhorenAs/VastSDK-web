@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createMediaFile, type VastDelivery, type VastMediaFile } from '../src/VastAd.js'
 import { VastError, VastException } from '../src/VastError.js'
-import { createMediaCapabilities, VastMediaFileSelector } from '../src/VastMediaFileSelector.js'
+import { createMediaCapabilities, mediaSelectionTargets, VastMediaFileSelector } from '../src/VastMediaFileSelector.js'
 
 /**
  * Foundation's `URL.lastPathComponent`. A copy of the helper in `support.ts`,
@@ -129,5 +129,71 @@ describe('VastMediaFileSelector', () => {
   /** MIME types arrive in any case; matching them exactly would refuse playable files. */
   it('mimeTypeMatchingIgnoresCase', () => {
     expect(lastPathComponent(selector.select([file('https://ads.test/a.mp4', { type: 'Video/MP4' })], capabilities).url)).toBe('a.mp4')
+  })
+})
+
+describe('media selection policy', () => {
+  const selector = new VastMediaFileSelector()
+  const box = createMediaCapabilities({ width: 1280, height: 720 })
+  const large = createMediaFile({ url: 'https://cdn.test/hd.mp4', mimeType: 'video/mp4', width: 1280, height: 720, bitrate: 3000 })
+  const small = { ...large, url: 'https://cdn.test/sd.mp4', width: 854, height: 480, bitrate: 900 }
+  const stream = { ...large, url: 'https://cdn.test/master.m3u8', mimeType: 'application/x-mpegURL', delivery: 'streaming' as const }
+
+  it('keeps one entry per URL and respects the adaptive preference and actual streaming support', () => {
+    const files = [large, small, { ...large }, stream]
+    expect(selector.rank(files, box)).toEqual([stream, large, small])
+    expect(selector.select(files, box, { preferAdaptiveStreaming: false })).toBe(large)
+    expect(selector.rank(files, { ...box, supportsStreaming: false })).toEqual([large, small])
+  })
+
+  it('tries a compatible MP4 before another manifest and normalizes container parameters', () => {
+    const otherStream = { ...stream, url: 'https://cdn.test/other.m3u8' }
+    const mp4 = { ...large, mimeType: 'VIDEO/MP4; codecs="avc1.42E01E"' }
+    expect(selector.rank([stream, otherStream, mp4], box)).toEqual([stream, mp4, otherStream])
+  })
+
+  it('accepts an exact codec-qualified MIME without allowing other codecs in that container', () => {
+    const avc = { ...large, mimeType: 'Video/MP4; codecs="avc1.42E01E"' }
+    const hevc = { ...small, mimeType: 'video/mp4; codecs="hvc1.1.6.L93.B0"' }
+    const restricted = { ...box, supportedMimeTypes: new Set(['video/mp4; codecs="avc1.42e01e"']) }
+    expect(selector.rank([hevc, avc, small], restricted)).toEqual([avc])
+    expect(selector.select([avc], box)).toBe(avc)
+  })
+
+  it('accounts for letterboxing, even if the square file fits one axis exactly', () => {
+    const square = { ...large, width: 720 }
+    const wide = { ...small, width: 1152, height: 648 }
+    expect(selector.select([square, wide], box)).toBe(wide)
+    expect(selector.select([square], box)).toBe(square)
+  })
+
+  it('keeps 20% headroom when a passive estimate exists and ignores absent or invalid observations', () => {
+    const slow = { ...box, estimatedBandwidthKbps: 1250 }
+    expect(mediaSelectionTargets(slow).preferredBitrate).toBe(1000)
+    expect(selector.select([large, small], slow)).toBe(small)
+    expect(selector.select([large, small], slow, { automaticBandwidthDetection: false })).toBe(large)
+    for (const value of [0, null, NaN, Infinity, -1]) {
+      expect(selector.select([large, small], { ...box, estimatedBandwidthKbps: value })).toBe(large)
+    }
+    expect(selector.select([large], slow)).toBe(large)
+  })
+
+  it('follows Data Saver in either orientation and allows an explicit opt-out', () => {
+    const saving = { ...box, saveData: true }
+    expect(selector.select([large, small], saving)).toBe(small)
+    expect(selector.select([large, small], box, { dataSaver: 'on' })).toBe(small)
+    expect(selector.select([large, small], saving, { dataSaver: 'off' })).toBe(large)
+    expect(selector.select([large], saving)).toBe(large)
+    expect(mediaSelectionTargets({ ...saving, width: 720, height: 1280 })).toMatchObject({
+      width: 480, height: 854, preferredBitrate: 1500,
+    })
+  })
+
+  it('applies explicit limits to all progressive alternatives, including declared ranges', () => {
+    const ranged = { ...small, bitrate: null, minBitrate: 600, maxBitrate: 1500 }
+    expect(selector.rank([large, small], box, { maximumResolution: { width: 854, height: 480 } })).toEqual([small])
+    expect(selector.rank([large, ranged], box, { maximumBitrate: 1000 })).toEqual([])
+    expect(selector.select([large, small], box, { maximumBitrate: 900 })).toBe(small)
+    expect(() => selector.select([large], box, { maximumBitrate: 100 })).toThrow(VastException)
   })
 })
